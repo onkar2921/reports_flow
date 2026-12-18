@@ -33,6 +33,7 @@ The API never builds a report. It validates the request, saves a job, sends a ti
 - **AI:** plain-English requests through LLM function calling, validated by the same zod schemas as the API, and confirmed by the user before anything runs. Report summaries use only aggregated numbers, never employee rows.
 - **Observability:** JSON logs with `jobId` and `traceId` on every line, viewable in Kibana locally or CloudWatch Logs Insights on AWS.
 - **Security:** bcrypt + JWT, ownership checks on every read, a private bucket, least-privilege IAM per component, secrets in SSM Parameter Store, no SSH port (Session Manager instead).
+- **Docker:** one small multi-stage image for every role (API, worker, insights, scheduler). Docker Compose runs the whole system on the real AWS code paths against local emulators, and scales workers with one flag. CI runs it end to end on every push.
 - **Infrastructure as code:** the whole AWS stack in one AWS CDK file, with CI on GitHub Actions.
 
 ## Tech stack
@@ -46,28 +47,54 @@ The API never builds a report. It validates the request, saves a job, sends a ti
 | Frontend | React 19, Vite |
 | Logging | pino, ELK (Elasticsearch, Logstash, Kibana) |
 | Testing | Vitest, Supertest, k6 |
-| DevOps | Docker, GitHub Actions, GitHub Container Registry |
+| Containers | Docker (multi-stage, BuildKit cache), Docker Compose, DynamoDB Local, ElasticMQ |
+| DevOps | GitHub Actions, GitHub Container Registry |
 
 ## Run it locally (no AWS needed)
 
+There are two ways, depending on what you want to see.
+
+### Option 1: Docker Compose (the full system)
+
 ```bash
-npm install
-npm run dev          # API + background worker + scheduler on http://localhost:3000
-npm run dev:web      # dashboard with hot reload on http://localhost:5173
+docker compose up --build                      # http://localhost:3000
+docker compose up -d --scale worker=3          # three report workers on one queue
+docker compose logs -f worker                  # watch reports spread across them
+docker compose down -v                         # stop and delete the data
 ```
 
-The first start generates a deterministic synthetic dataset of 100,000 employees (no real people). In local mode the queues and tables are in memory and the files are on disk, but the code paths are the same ones that run on AWS: only the adapters differ.
+This runs the same code as AWS (`MODE=aws`), pointed at free local emulators through the standard AWS SDK endpoint settings:
 
-To turn on the AI features, put `ANTHROPIC_API_KEY=...` in your environment before `npm run dev`.
+| Service | AWS | Docker Compose |
+| --- | --- | --- |
+| Tables | DynamoDB | DynamoDB Local (by AWS) |
+| Queues + dead-letter queues | SQS | ElasticMQ (web UI on http://localhost:9325) |
+| Files | S3 | a volume shared by the API and workers |
+| Workers | Lambda | containers that long-poll SQS |
+| Scheduler | EventBridge + Lambda | a container ticking every minute |
 
-### With ELK
+A one-shot `bootstrap` container creates the tables and the 100,000-employee dataset before anything else starts. Workers shut down gracefully: on `docker compose down`, a worker finishes the report in hand before exiting.
+
+Add ELK for searchable logs:
 
 ```bash
-docker compose -f ops/elk/docker-compose.yml up --build
+docker compose -f docker-compose.yml -f docker-compose.elk.yml up --build
 ./ops/elk/setup-kibana.sh
 ```
 
-Then open Kibana at http://localhost:5601 → Discover → "ReportFlow logs". Search `app.traceId : "<id>"` to follow one report from the API request to the worker and the insights step.
+Then open Kibana at http://localhost:5601 → Discover → "ReportFlow logs". Search `app.traceId : "<id>"` to follow one report from the API request to the worker that built it.
+
+### Option 2: Node only (fastest for coding)
+
+```bash
+npm install
+npm run dev          # API + in-process worker + scheduler on http://localhost:3000
+npm run dev:web      # dashboard with hot reload on http://localhost:5173
+```
+
+Everything runs in one process with in-memory tables and queues. Same business logic, different adapters.
+
+To turn on the AI features in either option, set `ANTHROPIC_API_KEY` (and `INSIGHTS_ENABLED=true` for Docker Compose).
 
 ## Deploy to AWS
 
@@ -76,11 +103,12 @@ See [docs/deploy.md](docs/deploy.md). In short: create two SSM parameters, push 
 ## Tests
 
 ```bash
-npm test             # 36 unit and integration tests
+npm test                       # 47 unit and integration tests
 npm run typecheck
+node scripts/e2e.mjs           # end-to-end against a running stack (CI runs it on Docker Compose)
 ```
 
-The tests cover the parts that are easy to get wrong: daylight-saving and month-end schedule math, duplicate SQS deliveries, a crashed worker's lease being taken over, retries ending in the dead-letter queue, two scheduler runs racing, ownership checks, expired download links, and AI output that invents a department being rejected.
+The DynamoDB adapters are tested against dynalite, a local DynamoDB emulator, so the real condition expressions and index queries are checked. The tests cover the parts that are easy to get wrong: daylight-saving and month-end schedule math, duplicate SQS deliveries, a crashed worker's lease being taken over, retries ending in the dead-letter queue, two scheduler runs racing, ownership checks, expired download links, and AI output that invents a department being rejected.
 
 ## Results
 
@@ -102,7 +130,9 @@ apps/api/          Express API; local mode runs the worker and scheduler in-proc
 apps/lambdas/      Worker, insights and scheduler Lambda handlers
 apps/web/          React dashboard
 infra/             AWS CDK stack
-ops/elk/           Docker Compose for Elasticsearch, Logstash, Kibana
+ops/               ElasticMQ queue config, Logstash pipeline, Kibana setup
+docker-compose.yml       Full system on local emulators
+docker-compose.elk.yml   Adds Elasticsearch, Logstash, Kibana
 load-tests/        k6 API test and burst throughput script
 docs/              How it works, deploy guide, results
 ```

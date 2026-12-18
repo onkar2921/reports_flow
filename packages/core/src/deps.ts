@@ -45,6 +45,20 @@ export function localDeps(logger: Logger, opts: { dataDir: string; publicBaseUrl
   };
 }
 
+/**
+ * Files go to S3 when FILES_BUCKET is set (AWS). In Docker Compose, where there is no S3,
+ * FILES_DIR points at a volume shared by the API and worker containers instead.
+ */
+function fileStoreFromEnv(s3: ReturnType<typeof clients>['s3']) {
+  if (process.env.FILES_BUCKET) return new S3FileStore(s3, process.env.FILES_BUCKET);
+  if (process.env.FILES_DIR) return new LocalFileStore(process.env.FILES_DIR, process.env.PUBLIC_URL ?? '', required('FILES_LINK_SECRET'));
+  throw new Error('Set FILES_BUCKET (S3) or FILES_DIR (shared volume)');
+}
+
+/**
+ * DynamoDB, SQS and S3 adapters. Endpoints come from the standard AWS SDK settings, so the same
+ * code talks to real AWS or to local emulators (AWS_ENDPOINT_URL_DYNAMODB, AWS_ENDPOINT_URL_SQS).
+ */
 export function awsDeps(logger: Logger): Deps {
   const { s3, sqs, db } = clients();
   const llm = llmFromEnv();
@@ -54,7 +68,7 @@ export function awsDeps(logger: Logger): Deps {
     users: new DynamoUserRepository(db, required('USERS_TABLE')),
     jobQueue: new SqsQueue(sqs, required('JOB_QUEUE_URL')),
     insightsQueue: new SqsQueue(sqs, required('INSIGHTS_QUEUE_URL')),
-    files: new S3FileStore(s3, required('FILES_BUCKET')),
+    files: fileStoreFromEnv(s3),
     ...(llm ? { llm } : {}),
     clock: { now: () => new Date() },
     logger,

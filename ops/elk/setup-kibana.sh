@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Creates the "ReportFlow logs" data view in Kibana, so Discover and Lens can use it.
+# Run after: docker compose -f docker-compose.yml -f docker-compose.elk.yml up --build
 set -euo pipefail
 KIBANA="${KIBANA_URL:-http://localhost:5601}"
 

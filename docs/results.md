@@ -8,7 +8,9 @@ Fill this in after deploying. Every number on the resume comes from this file.
 | --- | --- | --- |
 | 100,000-row Excel report | 2.77 s median, 3.19 s p95 | `npm run burst -- --jobs 40 --type employee_roster --format xlsx` |
 | Burst of 40 Excel reports | 21.3 jobs/min, 0 failed | same run |
-| Tests | 36 passing | `npm test` |
+| Tests | 47 passing | `npm test` |
+| 9 reports, 3 container-style workers (AWS mode, emulated DynamoDB/SQS) | split 3 / 3 / 3 across workers | multi-process local run |
+| Graceful shutdown mid-report | report finished, then the worker exited | SIGTERM during a 100,000-row Excel |
 
 ## AWS
 

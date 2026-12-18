@@ -116,7 +116,32 @@ Locally, Docker's GELF driver ships these lines to Logstash, which parses them i
 
 > Interview: *How would you debug a slow report in production?* Search by traceId to see each step's timing, then check `durationMs` by report type, and queue depth (`ApproximateNumberOfMessagesVisible`) for backlog.
 
-## 10. What I would add next
+## 10. Docker
+
+**One image, every role.** The same image runs the API (default command), the report worker, the insights worker, the scheduler and the bootstrap step; the command and `ROLE` pick which. One build to test, one to ship, no drift between roles.
+
+**Why the image is small and rebuilds fast** (`Dockerfile`):
+
+| Stage | Does | Why |
+| --- | --- | --- |
+| manifests | copies only `package.json` files and the lockfile | the install layers depend only on these, so editing code never reinstalls packages |
+| build | `npm ci` with a BuildKit cache mount, compiles TypeScript, builds the dashboard | the npm cache survives between builds |
+| prod-deps | `npm ci --omit=dev --workspace=@reportflow/api` | the runtime gets only the API's production packages: no React, Vite, CDK or TypeScript |
+| runtime | Alpine, non-root `node` user, `tini` as PID 1, a health check | small attack surface; `tini` forwards SIGTERM so Node can shut down cleanly |
+
+**Local AWS with emulators** (`docker-compose.yml`). The containers run with `MODE=aws`, the real AWS adapters, and the standard AWS SDK settings `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_SQS` point them at DynamoDB Local and ElasticMQ. No code knows it is talking to an emulator. Files use a shared volume, because the popular S3 emulators stopped being reliably available, and the `FileStore` port makes that a one-line choice.
+
+**Workers as containers** (`apps/api/src/worker.ts`, `sqsRunner.ts`). Lambda's SQS integration does polling for you. In a container, the runner does it: long-poll for up to 20 seconds, handle, delete on success, leave on failure (SQS retries it after the visibility timeout and dead-letters it after 5 receives). That is the same contract as Lambda, so `processJob` is unchanged.
+
+**Scaling.** `docker compose up --scale worker=3` starts three workers on one queue. SQS gives each message to one worker; if a message is delivered twice, the conditional claim in DynamoDB lets only one worker run it. CI runs exactly this and prints how many reports each container handled.
+
+**Graceful shutdown.** On SIGTERM the runner stops taking new messages, cancels an idle long-poll at once, and finishes the report in hand before exiting. `stop_grace_period: 2m` gives it time. Tested: a worker stopped in the middle of a 100,000-row report finished it, then exited.
+
+**Ordering.** A one-shot `bootstrap` container creates the tables and dataset; every other app container waits for it with `condition: service_completed_successfully`. Bootstrap retries while the emulators start, and is safe to run on every `up`.
+
+> Interview: *How do you test cloud code locally?* Emulators behind the SDK's endpoint settings, plus ports and adapters so the parts with no good emulator (here, S3) swap to a local implementation. *How do your workers scale?* Horizontally on one queue: more consumers, and idempotent processing makes duplicates harmless. *What happens when a container is stopped mid-job?* It finishes the job first (graceful shutdown); if it is killed anyway, the lease expires and another worker takes over.
+
+## 11. What I would add next
 
 - Redis for caching the report catalog and for rate limits shared across several API instances.
 - WebSocket or SSE push instead of polling for job status.

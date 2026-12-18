@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   DATASET_KEY,
+  LocalFileStore,
   awsDeps,
   createLogger,
   generateEmployees,
@@ -41,7 +42,9 @@ async function main() {
 
   if (mode === 'aws') {
     const deps = awsDeps(logger);
-    const app = createApp(deps, { jwtSecret: secret, webDir });
+    // In Docker Compose the files live on a shared volume instead of S3; the API serves their signed links.
+    const localFiles = deps.files instanceof LocalFileStore ? deps.files : undefined;
+    const app = createApp(deps, { jwtSecret: secret, webDir, ...(localFiles ? { localFiles } : {}) });
     const server = app.listen(port, () => logger.info({ port, mode, ai: Boolean(deps.llm), event: 'api.started' }, 'API listening'));
     process.on('SIGTERM', () => server.close());
     return;

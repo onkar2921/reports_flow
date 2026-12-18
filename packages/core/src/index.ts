@@ -17,3 +17,4 @@ export * from './adapters/localFiles.js';
 export * from './adapters/aws.js';
 export * from './adapters/anthropic.js';
 export * from './secrets.js';
+export * from './adapters/tables.js';

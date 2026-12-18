@@ -1,0 +1,92 @@
+# The full ReportFlow system on one machine, using the real AWS code paths against local emulators.
+#
+#   docker compose up --build                       # dashboard + API on http://localhost:3000
+#   docker compose up -d --scale worker=3           # three report workers sharing one queue
+#   docker compose logs -f worker                   # watch jobs spread across workers
+#   docker compose down -v                          # stop and delete all data
+#
+# Emulators (free, no accounts):
+#   DynamoDB -> amazon/dynamodb-local (by AWS)      SQS -> ElasticMQ (dead-letter queues included)
+#   S3       -> a shared volume; the API signs download links itself (see FileStore port).
+#
+# Add ELK:  docker compose -f docker-compose.yml -f docker-compose.elk.yml up --build
+
+name: reportflow
+
+x-app-env: &app-env
+  MODE: aws
+  APP_ENV: docker
+  LOG_LEVEL: info
+  AWS_REGION: ap-south-1
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
+  AWS_ENDPOINT_URL_SQS: http://sqs:9324
+  USERS_TABLE: reportflow-users
+  JOBS_TABLE: reportflow-jobs
+  SCHEDULES_TABLE: reportflow-schedules
+  JOB_QUEUE_URL: http://sqs:9324/000000000000/reportflow-jobs
+  INSIGHTS_QUEUE_URL: http://sqs:9324/000000000000/reportflow-insights
+  FILES_DIR: /data/files
+  FILES_LINK_SECRET: local-docker-files-secret
+  PUBLIC_URL: http://localhost:3000
+  JWT_SECRET: local-docker-jwt-secret
+  LEASE_SECONDS: "100"
+  EMPLOYEES: "100000"
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  INSIGHTS_ENABLED: ${INSIGHTS_ENABLED:-false}
+
+x-app: &app
+  image: reportflow:local
+  build: .
+  volumes: [files:/data/files]
+  restart: unless-stopped
+  depends_on:
+    bootstrap: { condition: service_completed_successfully }
+
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    command: ['-jar', 'DynamoDBLocal.jar', '-sharedDb', '-inMemory']
+    ports: ['127.0.0.1:8000:8000']
+
+  sqs:
+    image: softwaremill/elasticmq-native:1.6.16
+    volumes: ['./ops/elasticmq.conf:/opt/elasticmq.conf:ro']
+    ports: ['127.0.0.1:9324:9324', '127.0.0.1:9325:9325'] # 9325 = ElasticMQ web UI (queue depths)
+
+  # One-shot: creates the tables and the dataset, then exits. Everything else waits for it.
+  bootstrap:
+    <<: *app
+    command: ['node', 'apps/api/dist/bootstrap.js']
+    environment: *app-env
+    restart: 'no'
+    healthcheck: { disable: true }
+    depends_on: [dynamodb, sqs]
+
+  api:
+    <<: *app
+    environment: *app-env
+    ports: ['127.0.0.1:3000:3000']
+
+  worker:
+    <<: *app
+    command: ['node', 'apps/api/dist/worker.js']
+    environment: { <<: *app-env, ROLE: worker }
+    healthcheck: { disable: true } # the image's health check probes the API port; workers have none
+    stop_grace_period: 2m # let a report in progress finish on `docker compose down`
+
+  insights:
+    <<: *app
+    command: ['node', 'apps/api/dist/worker.js']
+    environment: { <<: *app-env, ROLE: insights }
+    healthcheck: { disable: true }
+
+  scheduler:
+    <<: *app
+    command: ['node', 'apps/api/dist/worker.js']
+    environment: { <<: *app-env, ROLE: scheduler }
+    healthcheck: { disable: true }
+
+volumes:
+  files:
