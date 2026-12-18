@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.local-data/
+cdk.out/
+coverage/
+*.log
+.DS_Store

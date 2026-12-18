@@ -1,0 +1,31 @@
+{
+  "name": "reportflow",
+  "private": true,
+  "description": "Serverless report generation platform: Express API on EC2, SQS queue, Lambda workers, S3 files, DynamoDB state, AI requests and summaries, ELK logging.",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "infra"
+  ],
+  "scripts": {
+    "dev": "tsc -b packages/core && npm run dev -w @reportflow/api",
+    "dev:web": "npm run dev -w @reportflow/web",
+    "build": "tsc -b packages/core apps/api apps/lambdas && npm run build -w @reportflow/web",
+    "typecheck": "tsc -b packages/core apps/api apps/lambdas && npm run typecheck -w @reportflow/web",
+    "test": "vitest run",
+    "seed": "tsc -b packages/core && tsx scripts/seed.ts",
+    "lint": "tsc -b packages/core apps/api apps/lambdas",
+    "start": "node apps/api/dist/server.js",
+    "burst": "tsx load-tests/burst.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "type": "module"
+}

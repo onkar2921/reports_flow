@@ -1,0 +1,9 @@
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+infra/cdk.out
+.local-data
+.git
+.env
+.env.*
+coverage

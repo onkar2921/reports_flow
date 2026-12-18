@@ -1,0 +1,9 @@
+{
+  "app": "npx tsx bin/app.ts",
+  "context": {
+    "imageUri": "ghcr.io/onkar2921/reportflow:latest",
+    "jwtSecretParam": "/reportflow/jwt-secret",
+    "anthropicApiKeyParam": "",
+    "alarmEmail": ""
+  }
+}

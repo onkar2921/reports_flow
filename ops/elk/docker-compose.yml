@@ -1,0 +1,64 @@
+# Local observability: ReportFlow (local mode) + Elasticsearch + Logstash + Kibana.
+#
+#   docker compose -f ops/elk/docker-compose.yml up --build
+#   ./ops/elk/setup-kibana.sh          # once, after Kibana is up
+#
+# App:     http://localhost:3000
+# Kibana:  http://localhost:5601  (Discover -> "ReportFlow logs")
+#
+# The app writes JSON logs to stdout. Docker's GELF logging driver ships every line to Logstash,
+# Logstash parses the JSON into fields (app.jobId, app.traceId, app.event, app.durationMs...),
+# and Elasticsearch indexes them for Kibana.
+#
+# Security is disabled here because this stack is for local demos only. Never expose it.
+name: reportflow-elk
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports: ['127.0.0.1:9200:9200']
+    volumes: [esdata:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ['CMD-SHELL', 'curl -s http://localhost:9200/_cluster/health | grep -qv red']
+      interval: 10s
+      retries: 30
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.17.0
+    environment:
+      - LS_JAVA_OPTS=-Xms256m -Xmx256m
+      - xpack.monitoring.enabled=false
+    volumes: ['./logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro']
+    ports: ['127.0.0.1:12201:12201/udp']
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.17.0
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports: ['127.0.0.1:5601:5601']
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+
+  reportflow:
+    build: { context: ../.., dockerfile: Dockerfile }
+    environment:
+      - MODE=local
+      - DATA_DIR=/tmp/reportflow
+      - EMPLOYEES=100000
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    ports: ['127.0.0.1:3000:3000']
+    depends_on: [logstash]
+    logging:
+      driver: gelf
+      options:
+        gelf-address: udp://127.0.0.1:12201
+        tag: reportflow
+
+volumes:
+  esdata:
