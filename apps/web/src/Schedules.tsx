@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ApiError, REPORT_TITLES, WEEKDAYS, api, type Format, type ReportType, type Rule, type Schedule, type Weekday } from './api';
-
-const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+import { ApiError, REPORT_TITLES, api, type Flow, type ReportRequest, type Schedule } from './api';
+import { describeFilters, fieldsOf, useCatalog } from './catalog';
+import { IconCalendar, IconClock, IconFlow, IconPause, IconPlay, IconTrash, REPORT_ICONS } from './icons';
+import { ReportBuilder, builderProblem } from './ReportBuilder';
+import { useRuleForm } from './RuleFields';
 
 export function Schedules({ version, onChanged, onAuthLost }: { version: number; onChanged: () => void; onAuthLost: () => void }) {
-  const [items, setItems] = useState<Schedule[]>([]);
+  const catalog = useCatalog();
+  const [items, setItems] = useState<Schedule[] | null>(null);
   const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
   const [name, setName] = useState('Weekly headcount');
-  const [reportType, setReportType] = useState<ReportType>('headcount_by_department');
-  const [format, setFormat] = useState<Format>('xlsx');
-  const [kind, setKind] = useState<Rule['kind']>('weekly');
-  const [everyNWeeks, setEveryNWeeks] = useState(1);
-  const [weekday, setWeekday] = useState<Weekday>(1);
-  const [day, setDay] = useState(1);
-  const [nth, setNth] = useState(1);
-  const [timeOfDay, setTimeOfDay] = useState('09:00');
+  const [request, setRequest] = useState<ReportRequest>({ reportType: 'headcount_by_department', format: 'xlsx', filters: {} });
+  const [flows, setFlows] = useState<Flow[]>([]);
+  const { rule, fields: ruleFields } = useRuleForm();
+
+  const def = catalog?.types.find((t) => t.reportType === request.reportType);
+  const problem = builderProblem(def, request);
 
   const guard = useCallback(
     async (work: () => Promise<void>) => {
@@ -29,146 +31,137 @@ export function Schedules({ version, onChanged, onAuthLost }: { version: number;
     [onAuthLost],
   );
 
-  const load = useCallback(() => guard(async () => setItems((await api.listSchedules()).items)), [guard]);
+  const load = useCallback(
+    () =>
+      guard(async () => {
+        const [schedules, flowList] = await Promise.all([api.listSchedules(), api.listFlows()]);
+        setItems(schedules.items);
+        setFlows(flowList.items);
+      }),
+    [guard],
+  );
   useEffect(() => {
     load();
   }, [load, version]);
 
-  const rule = (): Rule => {
-    if (kind === 'weekly') return { kind, everyNWeeks, weekday, timeOfDay, timezone };
-    if (kind === 'monthlyDay') return { kind, day, timeOfDay, timezone };
-    return { kind, nth, weekday, timeOfDay, timezone };
-  };
-
   const create = (e: FormEvent) => {
     e.preventDefault();
+    setMessage('');
     return guard(async () => {
-      await api.createSchedule(name, { reportType, format, filters: {} }, rule());
+      const s = await api.createSchedule(name, request, rule());
+      setMessage(`“${s.name}” saved. ${s.ruleText}.`);
       onChanged();
     });
   };
 
-  const weekdaySelect = (
-    <select value={weekday} onChange={(e) => setWeekday(Number(e.target.value) as Weekday)}>
-      {WEEKDAYS.map((d, i) => (
-        <option key={d} value={i + 1}>
-          {d}
-        </option>
-      ))}
-    </select>
-  );
-
   return (
     <>
       <section className="card">
-        <h2>New schedule</h2>
-        <form className="grid" onSubmit={create}>
-          <label>
-            Name
-            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
-          </label>
-          <label>
-            Report
-            <select value={reportType} onChange={(e) => setReportType(e.target.value as ReportType)}>
-              {Object.entries(REPORT_TITLES).map(([value, title]) => (
-                <option key={value} value={value}>
-                  {title}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Format
-            <select value={format} onChange={(e) => setFormat(e.target.value as Format)}>
-              <option value="xlsx">Excel</option>
-              <option value="csv">CSV</option>
-            </select>
-          </label>
-          <label>
-            Repeat
-            <select value={kind} onChange={(e) => setKind(e.target.value as Rule['kind'])}>
-              <option value="weekly">Every N weeks</option>
-              <option value="monthlyDay">Monthly on a day</option>
-              <option value="monthlyNthWeekday">Monthly on the nth weekday</option>
-            </select>
-          </label>
-          {kind === 'weekly' && (
-            <>
-              <label>
-                Every
-                <input type="number" min={1} max={12} value={everyNWeeks} onChange={(e) => setEveryNWeeks(Number(e.target.value))} /> weeks
-              </label>
-              <label>On {weekdaySelect}</label>
-            </>
-          )}
-          {kind === 'monthlyDay' && (
-            <label>
-              Day of month
-              <input type="number" min={1} max={31} value={day} onChange={(e) => setDay(Number(e.target.value))} />
-            </label>
-          )}
-          {kind === 'monthlyNthWeekday' && (
-            <>
-              <label>
-                Which
-                <select value={nth} onChange={(e) => setNth(Number(e.target.value))}>
-                  {['1st', '2nd', '3rd', '4th', '5th (or last)'].map((label, i) => (
-                    <option key={label} value={i + 1}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>Weekday {weekdaySelect}</label>
-            </>
-          )}
-          <label>
-            Time ({timezone})
-            <input type="time" value={timeOfDay} onChange={(e) => setTimeOfDay(e.target.value)} required />
-          </label>
-          <div className="actions">
-            <button type="submit">Create schedule</button>
+        <div className="card-head">
+          <div>
+            <h2>New schedule</h2>
+            <p className="sub">The same report, built automatically on a rhythm you choose.</p>
           </div>
-        </form>
-        {error && <p className="error">{error}</p>}
+        </div>
+
+        {!catalog ? (
+          <div className="skeleton" />
+        ) : (
+          <form onSubmit={create}>
+            <ReportBuilder types={catalog.types} value={request} onChange={setRequest} />
+
+            <section className="panel when">
+              <header className="panel-head">
+                <span className="panel-title">
+                  <IconCalendar /> When
+                </span>
+              </header>
+              <div className="when-grid">
+                <label className="field">
+                  <span>Name</span>
+                  <input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
+                </label>
+                {ruleFields}
+              </div>
+            </section>
+
+            <div className="submit-bar">
+              <div className="submit-summary">
+                <strong>{def?.title}</strong>
+                <span>
+                  {fieldsOf(def, request).length} columns
+                  {describeFilters(request.filters).length > 0 ? ` · ${describeFilters(request.filters).join(' · ')}` : ' · no filters'}
+                </span>
+              </div>
+              {problem && <span className="hint-bad">{problem}</span>}
+              <button type="submit" className="primary big" disabled={Boolean(problem)}>
+                <IconCalendar size={15} /> Create schedule
+              </button>
+            </div>
+          </form>
+        )}
+        {message && <div className="toast ok">{message}</div>}
+        {error && <div className="toast bad">{error}</div>}
       </section>
 
       <section className="card">
-        <h2>Your schedules</h2>
-        {items.length === 0 ? (
-          <p className="muted">No schedules yet.</p>
+        <div className="card-head">
+          <div>
+            <h2>Your schedules</h2>
+            <p className="sub">Checked every few minutes; each due run queues a report like any other.</p>
+          </div>
+        </div>
+        {items === null ? (
+          <div className="skeleton" />
+        ) : items.length === 0 ? (
+          <div className="empty">
+            <IconClock size={28} />
+            <strong>No schedules yet</strong>
+            <span>Create one above and it will show up here with its next run time.</span>
+          </div>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Report</th>
-                <th>When</th>
-                <th>Next run</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((s) => (
-                <tr key={s.scheduleId} className={s.active ? '' : 'paused'}>
-                  <td>{s.name}</td>
-                  <td>
-                    {REPORT_TITLES[s.request.reportType]} <span className="muted">{s.request.format.toUpperCase()}</span>
-                  </td>
-                  <td>{s.ruleText}</td>
-                  <td>{s.active ? new Date(s.nextRunAt).toLocaleString() : 'Paused'}</td>
-                  <td className="row">
+          <ul className="jobs">
+            {items.map((s) => {
+              const Icon = s.request ? REPORT_ICONS[s.request.reportType] : IconFlow;
+              const sdef = s.request && catalog?.types.find((t) => t.reportType === s.request!.reportType);
+              const flowName = s.flowId ? (flows.find((f) => f.flowId === s.flowId)?.name ?? 'Deleted flow') : '';
+              return (
+                <li key={s.scheduleId} className={`job${s.active ? '' : ' paused'}`}>
+                  <span className="job-icon">
+                    <Icon size={20} />
+                  </span>
+                  <div className="job-main">
+                    <div className="job-title">
+                      <strong>{s.name}</strong>
+                      <span className="fmt">{s.request ? (s.request.format === 'xlsx' ? 'XLSX' : 'CSV') : 'FLOW'}</span>
+                    </div>
+                    <div className="summary-chips">
+                      <span className="pill strong">{s.request ? REPORT_TITLES[s.request.reportType] : `Flow · ${flowName}`}</span>
+                      <span className="pill accent">{s.ruleText}</span>
+                      {s.request?.fields && <span className="pill">{fieldsOf(sdef || undefined, s.request).length} custom columns</span>}
+                      {describeFilters(s.request?.filters ?? {}).map((t) => (
+                        <span className="pill" key={t}>
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="job-meta">
+                    <span className={`status ${s.active ? 'done' : 'paused'}`}>{s.active ? 'Active' : 'Paused'}</span>
+                    <span className="meta-line">{s.active ? `Next: ${new Date(s.nextRunAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : 'Not running'}</span>
+                  </div>
+                  <div className="job-actions">
                     <button className="secondary" onClick={() => guard(async () => (await api.updateSchedule(s.scheduleId, { active: !s.active }), load()))}>
-                      {s.active ? 'Pause' : 'Resume'}
+                      {s.active ? <IconPause size={15} /> : <IconPlay size={15} />} {s.active ? 'Pause' : 'Resume'}
                     </button>
-                    <button className="secondary danger" onClick={() => guard(async () => (await api.deleteSchedule(s.scheduleId), load()))}>
-                      Delete
+                    <button className="icon-btn danger" aria-label={`Delete ${s.name}`} onClick={() => guard(async () => (await api.deleteSchedule(s.scheduleId), load()))}>
+                      <IconTrash size={16} />
                     </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         )}
       </section>
     </>

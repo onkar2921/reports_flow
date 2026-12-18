@@ -26,6 +26,8 @@ The API never builds a report. It validates the request, saves a job, sends a ti
 
 ## Features
 
+- **Flows (DAG pipelines):** chain sources, filters, computed columns, aggregates, joins, unions, sorts and selects into a graph that writes one or more files. Each step runs as its own queue message, so independent branches build in parallel on different workers; failed steps retry, and a failed run can resume from where it broke.
+- **Custom columns and filters:** pick the columns (and their order) for any report, or the group-by dimensions and metrics for summary reports; filter by department, location, band, status, join date and salary range.
 - **Asynchronous pipeline:** API → SQS → Lambda → S3, with the dashboard polling job status.
 - **Streaming:** rows stream from the dataset, through the CSV/Excel writer, into an S3 multipart upload. Memory stays flat no matter how big the report is.
 - **Fault tolerance:** conditional "claim" writes with a lease, idempotent retries, partial batch failures, a dead-letter queue and an alarm.
@@ -35,6 +37,35 @@ The API never builds a report. It validates the request, saves a job, sends a ti
 - **Security:** bcrypt + JWT, ownership checks on every read, a private bucket, least-privilege IAM per component, secrets in SSM Parameter Store, no SSH port (Session Manager instead).
 - **Docker:** one small multi-stage image for every role (API, worker, insights, scheduler). Docker Compose runs the whole system on the real AWS code paths against local emulators, and scales workers with one flag. CI runs it end to end on every push.
 - **Infrastructure as code:** the whole AWS stack in one AWS CDK file, with CI on GitHub Actions.
+
+## Flows: report pipelines as a DAG
+
+A flow is a graph of steps. A **source** reads employees (with filters), **transforms** reshape rows, and **outputs** write CSV or Excel files. One flow can branch, merge and produce several files in a single run.
+
+```mermaid
+flowchart TB
+  S[source: all employees] --> A[filter: active] --> HA[aggregate: headcount by dept]
+  S --> L[filter: left this year] --> EX[aggregate: exits by dept]
+  HA --> J[join on department]
+  EX --> J
+  J --> D[derive: attrition %] --> O[(output: Excel)]
+```
+
+| Step | Does |
+| --- | --- |
+| source | Employees from the dataset, with the same filters as reports |
+| filter | Keep rows matching all/any conditions (=, ≠, <, >, in, contains, empty…) |
+| derive | New columns: arithmetic, year of a date, numeric buckets, text concat, constants |
+| aggregate | Group by any columns; count, sum, avg, min, max, count distinct |
+| join | Inner or left join of two inputs on one or more keys |
+| union | Stack inputs, matching columns by name |
+| sort | Order by several columns, optionally keep the top N |
+| select | Pick, order and rename columns |
+| output | Write a CSV or Excel file with a signed download link |
+
+**How a run executes.** Every step is one message on the existing jobs queue, handled by the same worker as reports, so it gets the same claims, leases, retries and dead-letter queue. A step reads its inputs' rows (NDJSON in S3), writes its own, and then records "input done" on each child with a conditional DynamoDB update, once per parent. A child is queued when its last input finishes, so a diamond's two branches run on two workers at once and the join waits for both. Duplicate deliveries are harmless: the claim lets only one worker run a step, and a repeated message for a finished step only re-notifies its children, which also recovers from a worker that crashed between finishing a step and queueing the next. A step that fails every retry marks everything downstream as skipped while independent branches finish; **Retry** re-runs only the failed and skipped steps and reuses the rows already built.
+
+Flows are validated before they are saved (cycles, missing inputs, wrong number of inputs, columns that will not exist, outputs feeding other steps), and the editor gets the inferred columns of every step for its pickers. Runs keep a snapshot of the flow, so editing never changes a run in progress. Flows can be scheduled with the same rules as reports, and three templates are included (`packages/core/src/flows/templates.ts`).
 
 ## Tech stack
 
@@ -103,7 +134,7 @@ See [docs/deploy.md](docs/deploy.md). In short: create two SSM parameters, push 
 ## Tests
 
 ```bash
-npm test                       # 47 unit and integration tests
+npm test                       # 75 unit and integration tests
 npm run typecheck
 node scripts/e2e.mjs           # end-to-end against a running stack (CI runs it on Docker Compose)
 ```
@@ -126,6 +157,7 @@ AWS numbers (Lambda concurrency, p95 API latency under k6) go in [docs/results.m
 
 ```
 packages/core/     Domain logic, ports and adapters (memory, AWS, Anthropic) + tests
+  src/flows/       Flow schema, graph checks and column inference, step engine, run orchestration
 apps/api/          Express API; local mode runs the worker and scheduler in-process
 apps/lambdas/      Worker, insights and scheduler Lambda handlers
 apps/web/          React dashboard

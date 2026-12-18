@@ -4,10 +4,10 @@
  *  - local: everything in memory, files on disk. `npm run dev` needs no AWS account.
  *  - aws: DynamoDB, SQS and S3, configured from environment variables set by the CDK stack.
  */
-import { DynamoJobRepository, DynamoScheduleRepository, DynamoUserRepository, S3FileStore, SqsQueue, clients } from './adapters/aws.js';
+import { DynamoFlowRepository, DynamoFlowRunRepository, DynamoJobRepository, DynamoScheduleRepository, DynamoUserRepository, S3FileStore, SqsQueue, clients } from './adapters/aws.js';
 import { AnthropicLlm } from './adapters/anthropic.js';
 import { LocalFileStore } from './adapters/localFiles.js';
-import { MemoryJobRepository, MemoryQueue, MemoryScheduleRepository, MemoryUserRepository } from './adapters/memory.js';
+import { MemoryFlowRepository, MemoryFlowRunRepository, MemoryJobRepository, MemoryQueue, MemoryScheduleRepository, MemoryUserRepository } from './adapters/memory.js';
 import type { Deps, Llm } from './ports.js';
 import type { Logger } from 'pino';
 
@@ -35,6 +35,8 @@ export function localDeps(logger: Logger, opts: { dataDir: string; publicBaseUrl
     jobs: new MemoryJobRepository(),
     schedules: new MemoryScheduleRepository(),
     users: new MemoryUserRepository(),
+    flows: new MemoryFlowRepository(),
+    flowRuns: new MemoryFlowRunRepository(),
     jobQueue: new MemoryQueue(DEFAULT_CONFIG.maxAttempts),
     insightsQueue: new MemoryQueue(3),
     files: new LocalFileStore(opts.dataDir, opts.publicBaseUrl, opts.secret),
@@ -66,6 +68,8 @@ export function awsDeps(logger: Logger): Deps {
     jobs: new DynamoJobRepository(db, required('JOBS_TABLE')),
     schedules: new DynamoScheduleRepository(db, required('SCHEDULES_TABLE')),
     users: new DynamoUserRepository(db, required('USERS_TABLE')),
+    flows: new DynamoFlowRepository(db, required('FLOWS_TABLE')),
+    flowRuns: new DynamoFlowRunRepository(db, required('FLOW_RUNS_TABLE')),
     jobQueue: new SqsQueue(sqs, required('JOB_QUEUE_URL')),
     insightsQueue: new SqsQueue(sqs, required('INSIGHTS_QUEUE_URL')),
     files: fileStoreFromEnv(s3),

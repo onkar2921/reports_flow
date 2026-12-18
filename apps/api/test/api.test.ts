@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import { pino } from 'pino';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { DATASET_KEY, generateEmployees, generateInsights, localDeps, processJob, type LocalDeps } from '@reportflow/core';
+import { DATASET_KEY, FLOW_TEMPLATES, generateEmployees, generateInsights, localDeps, processJob, processMessage, type LocalDeps } from '@reportflow/core';
 import { createApp } from '../src/app.js';
 
 let deps: LocalDeps;
@@ -105,5 +105,49 @@ describe('API', () => {
   it('reports health', async () => {
     await deps.insightsQueue.processAll((m) => generateInsights(deps, m));
     expect((await request(app).get('/api/health')).body).toEqual({ ok: true, ai: false });
+  });
+
+  it('saves, validates, runs and downloads a flow, and keeps it private', async () => {
+    const token = await signup('flows@example.com');
+    const auth = { Authorization: `Bearer ${token}` };
+    const other = { Authorization: `Bearer ${await signup('nosy@example.com')}` };
+
+    const templates = await request(app).get('/api/flow-templates').set(auth);
+    expect(templates.body.items.length).toBeGreaterThanOrEqual(3);
+    const definition = FLOW_TEMPLATES.find((t) => t.id === 'top_earners_and_summary')!.definition;
+
+    const check = await request(app).post('/api/flows/validate').set(auth).send(definition);
+    expect(check.body).toMatchObject({ valid: true, errors: [] });
+    expect(check.body.columns.by_location.map((c: { name: string }) => c.name)).toEqual(['location', 'engineers', 'avgSalary', 'minSalary', 'maxSalary', 'avgTenure']);
+
+    const broken = { ...definition, nodes: definition.nodes.filter((n) => n.id !== 'top') };
+    const rejected = await request(app).post('/api/flows').set(auth).send(broken);
+    expect(rejected.status).toBe(400);
+    expect(rejected.body.error.details).toContainEqual({ nodeId: 'top_cols', message: 'Input "top" does not exist' });
+
+    const created = await request(app).post('/api/flows').set(auth).send(definition);
+    expect(created.status).toBe(201);
+    const { flowId } = created.body;
+    expect((await request(app).get('/api/flows').set(auth)).body.items.map((f: { flowId: string }) => f.flowId)).toEqual([flowId]);
+    expect((await request(app).get(`/api/flows/${flowId}`).set(other)).status).toBe(404);
+    expect((await request(app).post(`/api/flows/${flowId}/runs`).set(other)).status).toBe(404);
+
+    const started = await request(app).post(`/api/flows/${flowId}/runs`).set(auth);
+    expect(started.status).toBe(202);
+    await deps.jobQueue.processAll((m, n) => processMessage(deps, m, n));
+
+    const run = await request(app).get(`/api/flow-runs/${started.body.runId}`).set(auth);
+    expect(run.body.run.status).toBe('DONE');
+    const file = await request(app).get(run.body.downloads.top_file);
+    expect(file.status).toBe(200);
+    expect(file.text.split('\n')[0]).toBe('employeeId,name,title,location,band,salary,tenureYears');
+
+    const preview = await request(app).get(`/api/flow-runs/${started.body.runId}/nodes/by_location/preview?limit=2`).set(auth);
+    expect(preview.body.rows).toHaveLength(2);
+    expect((await request(app).get(`/api/flow-runs/${started.body.runId}`).set(other)).status).toBe(404);
+    expect((await request(app).get(`/api/flows/${flowId}/runs`).set(auth)).body.items).toHaveLength(1);
+
+    expect((await request(app).delete(`/api/flows/${flowId}`).set(auth)).status).toBe(204);
+    expect((await request(app).get(`/api/flows/${flowId}`).set(auth)).status).toBe(404);
   });
 });

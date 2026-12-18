@@ -7,7 +7,18 @@ import { join } from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   AppError,
+  FLOW_TEMPLATES,
   REPORT_CATALOG,
+  createFlow,
+  deleteFlow,
+  getFlowForUser,
+  getFlowRunForUser,
+  listFlowRuns,
+  previewFlowNode,
+  retryFlowRun,
+  startFlowRun,
+  updateFlow,
+  validateFlow,
   createReportJob,
   createSchedule,
   deleteSchedule,
@@ -42,7 +53,7 @@ export function createApp(deps: Deps, options: AppOptions) {
 
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '32kb' }));
+  app.use(express.json({ limit: '128kb' })); // flows can hold up to 40 steps
 
   // Request id + one structured log line per request. The id becomes the job's traceId.
   app.use((req: Request & { id?: string }, res, next) => {
@@ -105,6 +116,33 @@ export function createApp(deps: Deps, options: AppOptions) {
     res.json({ draft, ruleText: draft.schedule ? describeRule(draft.schedule.rule) : undefined });
   });
 
+  // --- Flows (DAG pipelines) ------------------------------------------------------------
+  app.get('/api/flow-templates', requireUser, (_req, res) => res.json({ items: FLOW_TEMPLATES }));
+  app.post('/api/flows/validate', requireUser, (req, res) => res.json(validateFlow(req.body)));
+  app.get('/api/flows', requireUser, async (req: AuthedRequest, res) => res.json({ items: await deps.flows.listByUser(user(req)) }));
+  app.post('/api/flows', requireUser, async (req: AuthedRequest, res) => res.status(201).json(await createFlow(deps, user(req), req.body)));
+  app.get('/api/flows/:id', requireUser, async (req: AuthedRequest, res) => res.json(await getFlowForUser(deps, user(req), String(req.params.id))));
+  app.put('/api/flows/:id', requireUser, async (req: AuthedRequest, res) => res.json(await updateFlow(deps, user(req), String(req.params.id), req.body)));
+  app.delete('/api/flows/:id', requireUser, async (req: AuthedRequest, res) => {
+    await deleteFlow(deps, user(req), String(req.params.id));
+    res.status(204).end();
+  });
+
+  app.post('/api/flows/:id/runs', requireUser, async (req: AuthedRequest & { id?: string }, res) => {
+    const run = await startFlowRun(deps, user(req), String(req.params.id), { traceId: req.id });
+    res.status(202).json({ runId: run.runId, status: run.status });
+  });
+  app.get('/api/flows/:id/runs', requireUser, async (req: AuthedRequest, res) => res.json({ items: await listFlowRuns(deps, user(req), String(req.params.id)) }));
+  app.get('/api/flow-runs/:runId', requireUser, async (req: AuthedRequest, res) => res.json(await getFlowRunForUser(deps, user(req), String(req.params.runId))));
+  app.post('/api/flow-runs/:runId/retry', requireUser, async (req: AuthedRequest, res) => {
+    const run = await retryFlowRun(deps, user(req), String(req.params.runId));
+    res.status(202).json({ runId: run.runId, status: run.status });
+  });
+  app.get('/api/flow-runs/:runId/nodes/:nodeId/preview', requireUser, async (req: AuthedRequest, res) => {
+    const limit = Math.min(Math.max(Number(req.query.limit ?? 50) || 50, 1), 200);
+    res.json(await previewFlowNode(deps, user(req), String(req.params.runId), String(req.params.nodeId), limit));
+  });
+
   // --- Schedules ----------------------------------------------------------------------
   app.post('/api/schedules', requireUser, async (req: AuthedRequest, res) => {
     const s = await createSchedule(deps, user(req), req.body);
@@ -132,7 +170,8 @@ export function createApp(deps: Deps, options: AppOptions) {
     app.get('/local-files/:token', (req, res) => {
       const file = files.verify(String(req.params.token));
       if (!file) return res.status(403).json({ error: { code: 'link_expired', message: 'This download link has expired. Open the report again for a new one.' } });
-      res.download(file.path, file.name);
+      // dotfiles: 'allow' because the local data folder is .local-data; the path itself comes from a verified token.
+      res.download(file.path, file.name, { dotfiles: 'allow' });
     });
   }
 

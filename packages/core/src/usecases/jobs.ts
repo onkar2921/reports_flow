@@ -11,7 +11,7 @@ import { notFound, badRequest, conflict } from '../errors.js';
 import { reportRequestSchema } from '../domain/schemas.js';
 import type { Job, JobMessage } from '../domain/types.js';
 import type { Deps } from '../ports.js';
-import { REPORTS, parseEmployees, reportTitle } from '../reports/builder.js';
+import { buildReport, parseEmployees, reportColumns, reportTitle } from '../reports/builder.js';
 import { createRowWriter } from '../reports/writers.js';
 import { DATASET_KEY } from '../domain/dataset.js';
 
@@ -86,15 +86,14 @@ export async function processJob(deps: Deps, message: JobMessage, receiveCount: 
   const started = Date.now();
   try {
     // 2. Build and upload at the same time: rows stream from the dataset, through the writer, into storage.
-    const definition = REPORTS[job.request.reportType];
-    const writer = createRowWriter(job.request.format, definition.columns, reportTitle(job.request.reportType));
+    const writer = createRowWriter(job.request.format, reportColumns(job.request), reportTitle(job.request.reportType));
     const body = new PassThrough();
     const upload = deps.files.putStream(job.fileKey, body, writer.contentType);
     const piping = pipeline(writer.stream, body);
     const build = (async () => {
       try {
         const employees = parseEmployees(deps.files.readLines(DATASET_KEY));
-        const stats = await definition.run(employees, writer, job.request, { today: now.toISOString().slice(0, 10) });
+        const stats = await buildReport(employees, writer, job.request, { today: now.toISOString().slice(0, 10) });
         await writer.end();
         return stats;
       } catch (error) {

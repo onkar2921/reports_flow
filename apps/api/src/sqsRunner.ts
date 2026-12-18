@@ -11,13 +11,13 @@
  * so `docker compose down` or a deploy never cuts a report in half.
  */
 import { DeleteMessageCommand, ReceiveMessageCommand, type SQSClient } from '@aws-sdk/client-sqs';
-import type { JobMessage, Logger } from '@reportflow/core';
+import type { Logger, QueueMessage } from '@reportflow/core';
 
 export interface RunnerOptions {
   sqs: SQSClient;
   queueUrl: string;
   logger: Logger;
-  handle: (message: JobMessage, receiveCount: number) => Promise<unknown>;
+  handle: (message: QueueMessage, receiveCount: number) => Promise<unknown>;
   batchSize?: number;
   waitSeconds?: number;
 }
@@ -60,7 +60,7 @@ export class SqsRunner {
     for (const msg of out.Messages ?? []) {
       const receiveCount = Number(msg.Attributes?.ApproximateReceiveCount ?? '1');
       try {
-        await handle(JSON.parse(msg.Body ?? '{}') as JobMessage, receiveCount);
+        await handle(JSON.parse(msg.Body ?? '{}') as QueueMessage, receiveCount);
         await sqs.send(new DeleteMessageCommand({ QueueUrl: queueUrl, ReceiptHandle: msg.ReceiptHandle }));
       } catch (error) {
         logger.warn({ err: error, messageId: msg.MessageId, receiveCount, event: 'sqs.message_failed' }, 'message failed; it will be retried after the visibility timeout');

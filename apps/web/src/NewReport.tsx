@@ -1,5 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { ApiError, DEPARTMENTS, LOCATIONS, REPORT_TITLES, api, type Draft, type Format, type ReportRequest, type ReportType } from './api';
+import { useState, type FormEvent } from 'react';
+import { ApiError, REPORT_TITLES, api, type Draft, type ReportRequest } from './api';
+import { describeFilters, fieldsOf, useCatalog } from './catalog';
+import { IconPlay, IconSparkle } from './icons';
+import { ReportBuilder, builderProblem } from './ReportBuilder';
 
 interface Props {
   onCreated: () => void;
@@ -7,22 +10,20 @@ interface Props {
   onAuthLost: () => void;
 }
 
-/** Request a report with the form, or describe it in plain English and let the AI fill in the form. */
+const INITIAL: ReportRequest = { reportType: 'headcount_by_department', format: 'xlsx', filters: {} };
+
+/** Build a report with the builder, or describe it in plain English and let the AI fill the builder in. */
 export function NewReport({ onCreated, onScheduled, onAuthLost }: Props) {
-  const [aiEnabled, setAiEnabled] = useState(false);
-  const [reportType, setReportType] = useState<ReportType>('headcount_by_department');
-  const [format, setFormat] = useState<Format>('xlsx');
-  const [departments, setDepartments] = useState<string[]>([]);
-  const [locations, setLocations] = useState<string[]>([]);
+  const catalog = useCatalog();
+  const [request, setRequest] = useState<ReportRequest>(INITIAL);
   const [text, setText] = useState('');
   const [draft, setDraft] = useState<{ draft: Draft; ruleText?: string } | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    api.reportTypes().then((r) => setAiEnabled(r.ai)).catch(() => undefined);
-  }, []);
+  const def = catalog?.types.find((t) => t.reportType === request.reportType);
+  const problem = builderProblem(def, request);
 
   const handle = async (work: () => Promise<void>) => {
     setBusy(true);
@@ -38,17 +39,11 @@ export function NewReport({ onCreated, onScheduled, onAuthLost }: Props) {
     }
   };
 
-  const formRequest = (): ReportRequest => ({
-    reportType,
-    format,
-    filters: { ...(departments.length ? { departments } : {}), ...(locations.length ? { locations } : {}) },
-  });
-
-  const submitForm = (e: FormEvent) => {
+  const run = (e: FormEvent) => {
     e.preventDefault();
     return handle(async () => {
-      await api.createReport(formRequest());
-      setMessage('Queued. It will appear below as soon as the worker picks it up.');
+      await api.createReport(request);
+      setMessage(`${REPORT_TITLES[request.reportType]} is queued. Watch it build below.`);
       onCreated();
     });
   };
@@ -75,92 +70,90 @@ export function NewReport({ onCreated, onScheduled, onAuthLost }: Props) {
       }
     });
 
+  const editDraft = () => {
+    if (!draft) return;
+    setRequest({ ...draft.draft.request, filters: { ...draft.draft.request.filters } });
+    setDraft(null);
+  };
+
+  const draftDef = draft && catalog?.types.find((t) => t.reportType === draft.draft.request.reportType);
+
   return (
     <section className="card">
-      <h2>New report</h2>
+      <div className="card-head">
+        <div>
+          <h2>New report</h2>
+          <p className="sub">Pick a report, choose its columns and filters, and it builds in the background.</p>
+        </div>
+      </div>
 
-      {aiEnabled && (
-        <form className="ai" onSubmit={askAi}>
-          <label>
-            Describe it in plain English
-            <input value={text} onChange={(e) => setText(e.target.value)} placeholder="e.g. Sales headcount by location as Excel, every 2nd Monday at 9am" maxLength={500} />
-          </label>
-          <button type="submit" disabled={busy || text.trim().length < 3}>
-            Read my request
+      {catalog?.ai && (
+        <form className="ai-bar" onSubmit={askAi}>
+          <IconSparkle className="ai-icon" size={20} />
+          <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Describe it: “Sales roster with salary and tenure, joined since 2022, as CSV”" maxLength={500} aria-label="Describe the report in plain English" />
+          <button type="submit" className="ai-go" disabled={busy || text.trim().length < 3}>
+            {busy && !draft ? 'Reading…' : 'Ask AI'}
           </button>
         </form>
       )}
 
       {draft && (
         <div className="draft">
-          <p>
-            <strong>Here is how I read it:</strong> {draft.draft.explanation}
-          </p>
-          <ul>
-            <li>Report: {REPORT_TITLES[draft.draft.request.reportType]} ({draft.draft.request.format.toUpperCase()})</li>
-            {draft.draft.request.filters.departments && <li>Departments: {draft.draft.request.filters.departments.join(', ')}</li>}
-            {draft.draft.request.filters.locations && <li>Locations: {draft.draft.request.filters.locations.join(', ')}</li>}
-            {(draft.draft.request.filters.from || draft.draft.request.filters.to) && (
-              <li>
-                Dates: {draft.draft.request.filters.from ?? '…'} to {draft.draft.request.filters.to ?? 'today'}
-              </li>
-            )}
-            {draft.ruleText && <li>Schedule: {draft.ruleText}</li>}
-          </ul>
+          <div className="draft-head">
+            <IconSparkle size={16} /> <strong>Here is how I read it</strong>
+          </div>
+          <p>{draft.draft.explanation}</p>
+          <div className="summary-chips">
+            <span className="pill strong">
+              {REPORT_TITLES[draft.draft.request.reportType]} · {draft.draft.request.format.toUpperCase()}
+            </span>
+            {describeFilters(draft.draft.request.filters).map((t) => (
+              <span className="pill" key={t}>
+                {t}
+              </span>
+            ))}
+            {draft.draft.request.fields && <span className="pill">{fieldsOf(draftDef ?? undefined, draft.draft.request).map((x) => x.label).join(' · ')}</span>}
+            {draft.ruleText && <span className="pill accent">{draft.ruleText}</span>}
+          </div>
           <div className="row">
-            <button onClick={confirmDraft} disabled={busy}>
+            <button className="primary" onClick={confirmDraft} disabled={busy}>
               {draft.draft.schedule ? 'Create schedule' : 'Run report'}
             </button>
-            <button className="secondary" onClick={() => setDraft(null)}>
-              Cancel
+            {!draft.draft.schedule && (
+              <button className="secondary" onClick={editDraft}>
+                Edit in builder
+              </button>
+            )}
+            <button className="ghost" onClick={() => setDraft(null)}>
+              Dismiss
             </button>
           </div>
         </div>
       )}
 
-      <form onSubmit={submitForm} className="grid">
-        <label>
-          Report
-          <select value={reportType} onChange={(e) => setReportType(e.target.value as ReportType)}>
-            {Object.entries(REPORT_TITLES).map(([value, title]) => (
-              <option key={value} value={value}>
-                {title}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Format
-          <select value={format} onChange={(e) => setFormat(e.target.value as Format)}>
-            <option value="xlsx">Excel</option>
-            <option value="csv">CSV</option>
-          </select>
-        </label>
-        <label>
-          Departments
-          <select multiple value={departments} onChange={(e) => setDepartments([...e.target.selectedOptions].map((o) => o.value))}>
-            {DEPARTMENTS.map((d) => (
-              <option key={d}>{d}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Locations
-          <select multiple value={locations} onChange={(e) => setLocations([...e.target.selectedOptions].map((o) => o.value))}>
-            {LOCATIONS.map((l) => (
-              <option key={l}>{l}</option>
-            ))}
-          </select>
-        </label>
-        <div className="actions">
-          <button type="submit" disabled={busy}>
-            Run report
-          </button>
-          <span className="muted">Leave departments and locations empty for all.</span>
-        </div>
-      </form>
-      {message && <p className="ok">{message}</p>}
-      {error && <p className="error">{error}</p>}
+      {!catalog ? (
+        <div className="skeleton" />
+      ) : (
+        <form onSubmit={run}>
+          <ReportBuilder types={catalog.types} value={request} onChange={setRequest} />
+          <div className="submit-bar">
+            <div className="submit-summary">
+              <strong>{def?.title}</strong>
+              <span>
+                {fieldsOf(def, request).length} column{fieldsOf(def, request).length === 1 ? '' : 's'}
+                {describeFilters(request.filters).length > 0 ? ` · ${describeFilters(request.filters).join(' · ')}` : ' · no filters'}
+              </span>
+            </div>
+            {problem && <span className="hint-bad">{problem}</span>}
+            <button type="submit" className="primary big" disabled={busy || Boolean(problem)}>
+              <IconPlay size={15} /> Run report
+            </button>
+          </div>
+        </form>
+      )}
+
+      {message && <div className="toast ok">{message}</div>}
+      {error && <div className="toast bad">{error}</div>}
     </section>
   );
 }

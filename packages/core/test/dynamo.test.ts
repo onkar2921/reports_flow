@@ -7,15 +7,18 @@ import type { AddressInfo } from 'node:net';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import dynalite from 'dynalite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DynamoJobRepository, DynamoScheduleRepository, DynamoUserRepository, documentClient } from '../src/adapters/aws.js';
+import { DynamoFlowRepository, DynamoFlowRunRepository, DynamoJobRepository, DynamoScheduleRepository, DynamoUserRepository, documentClient } from '../src/adapters/aws.js';
+import type { Flow, FlowRun } from '../src/flows/schema.js';
 import { ensureTables } from '../src/adapters/tables.js';
 import type { Job, Schedule } from '../src/domain/types.js';
 
-const names = { users: 'users', jobs: 'jobs', schedules: 'schedules' };
+const names = { users: 'users', jobs: 'jobs', schedules: 'schedules', flows: 'flows', flowRuns: 'flow_runs' };
 let server: ReturnType<typeof dynalite>;
 let jobs: DynamoJobRepository;
 let schedules: DynamoScheduleRepository;
 let users: DynamoUserRepository;
+let flows: DynamoFlowRepository;
+let runs: DynamoFlowRunRepository;
 
 beforeAll(async () => {
   server = dynalite({ createTableMs: 0, deleteTableMs: 0, updateTableMs: 0 });
@@ -28,6 +31,8 @@ beforeAll(async () => {
   jobs = new DynamoJobRepository(db, names.jobs);
   schedules = new DynamoScheduleRepository(db, names.schedules);
   users = new DynamoUserRepository(db, names.users);
+  flows = new DynamoFlowRepository(db, names.flows);
+  runs = new DynamoFlowRunRepository(db, names.flowRuns);
 });
 
 afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
@@ -138,5 +143,96 @@ describe('DynamoUserRepository', () => {
     expect(await users.create(user)).toBe(true);
     expect(await users.create({ ...user, userId: 'usr_y' })).toBe(false);
     expect((await users.getByEmail('x@example.com'))?.userId).toBe('usr_x');
+  });
+});
+
+describe('DynamoDB flow adapters', () => {
+  const definition = {
+    name: 'Diamond',
+    nodes: [
+      { id: 'src', type: 'source' as const, inputs: [], config: { filters: {} } },
+      { id: 'a', type: 'sort' as const, inputs: ['src'], config: { by: [{ field: 'name', dir: 'asc' as const }] } },
+      { id: 'b', type: 'sort' as const, inputs: ['src'], config: { by: [{ field: 'salary', dir: 'desc' as const }] } },
+      { id: 'u', type: 'union' as const, inputs: ['a', 'b'], config: {} },
+      { id: 'out', type: 'output' as const, inputs: ['u'], config: { name: 'x', format: 'csv' as const } },
+    ],
+  };
+  const run = (runId: string, createdAt = '2026-12-18T10:00:00.000Z'): FlowRun => ({
+    runId,
+    flowId: 'flw_1',
+    userId: 'usr_1',
+    flowName: 'Diamond',
+    definition,
+    status: 'RUNNING',
+    createdAt,
+    traceId: 'tr_1',
+    nodes: {
+      src: { status: 'QUEUED', remaining: 0, got: {}, attempts: 0 },
+      a: { status: 'PENDING', remaining: 1, got: {}, attempts: 0 },
+      b: { status: 'PENDING', remaining: 1, got: {}, attempts: 0 },
+      u: { status: 'PENDING', remaining: 2, got: {}, attempts: 0 },
+      out: { status: 'PENDING', remaining: 1, got: {}, attempts: 0 },
+    },
+  });
+
+  it('stores flows and lists them newest first', async () => {
+    const f = (flowId: string, updatedAt: string): Flow => ({ ...definition, flowId, userId: 'usr_f', createdAt: updatedAt, updatedAt });
+    await flows.create(f('flw_a', '2026-12-01T00:00:00Z'));
+    await flows.create(f('flw_b', '2026-12-02T00:00:00Z'));
+    await expect(flows.create(f('flw_a', '2026-12-03T00:00:00Z'))).rejects.toThrow();
+    expect((await flows.listByUser('usr_f')).map((x) => x.flowId)).toEqual(['flw_b', 'flw_a']);
+    await flows.delete('flw_a');
+    expect(await flows.get('flw_a')).toBeUndefined();
+  });
+
+  it('claims a node once, and lets a second worker take it over only after the lease', async () => {
+    await runs.create(run('run_claim'));
+    const t0 = new Date('2026-12-18T10:00:00Z');
+    const lease = new Date(t0.getTime() + 300_000);
+    expect((await runs.claimNode('run_claim', 'src', t0, lease))?.nodes.src).toMatchObject({ status: 'RUNNING', attempts: 1 });
+    expect(await runs.claimNode('run_claim', 'src', t0, lease)).toBeUndefined();
+    expect(await runs.claimNode('run_claim', 'a', t0, lease)).toBeUndefined(); // its input is not done
+    const later = new Date(t0.getTime() + 301_000);
+    expect((await runs.claimNode('run_claim', 'src', later, new Date(later.getTime() + 300_000)))?.nodes.src?.attempts).toBe(2);
+  });
+
+  it('counts each input once, so a join waits for both sides', async () => {
+    await runs.create(run('run_fanin'));
+    expect(await runs.markInputDone('run_fanin', 'u', 'a')).toMatchObject({ remaining: 1, got: { a: true } });
+    expect(await runs.markInputDone('run_fanin', 'u', 'a')).toMatchObject({ remaining: 1 }); // duplicate: no change
+    expect(await runs.markInputDone('run_fanin', 'u', 'b')).toMatchObject({ remaining: 0, got: { a: true, b: true } });
+    const t = new Date('2026-12-18T10:00:00Z');
+    expect((await runs.claimNode('run_fanin', 'u', t, new Date(t.getTime() + 1000)))?.nodes.u?.status).toBe('RUNNING');
+  });
+
+  it('completes, releases, fails, skips and finishes with the right conditions', async () => {
+    await runs.create(run('run_life'));
+    const t = new Date('2026-12-18T10:00:00Z');
+    await runs.claimNode('run_life', 'src', t, new Date(t.getTime() + 1000));
+    await runs.releaseNode('run_life', 'src', 'boom');
+    expect((await runs.get('run_life'))?.nodes.src).toMatchObject({ status: 'QUEUED', error: 'boom' });
+    await runs.claimNode('run_life', 'src', t, new Date(t.getTime() + 1000));
+    await runs.completeNode('run_life', 'src', { finishedAt: t.toISOString(), rowCount: 10, durationMs: 5, columns: ['x'], fileKey: 'k' });
+    const done = (await runs.get('run_life'))!.nodes.src!;
+    expect(done).toMatchObject({ status: 'DONE', rowCount: 10, columns: ['x'], fileKey: 'k' });
+    expect(done.error).toBeUndefined();
+    expect(done.leaseUntil).toBeUndefined();
+
+    await runs.failNode('run_life', 'a', 'bad', t.toISOString());
+    await runs.skipNode('run_life', 'u', 'input failed');
+    await runs.skipNode('run_life', 'src', 'never'); // DONE nodes are never skipped
+    const after = (await runs.get('run_life'))!;
+    expect([after.nodes.a?.status, after.nodes.u?.status, after.nodes.src?.status]).toEqual(['FAILED', 'SKIPPED', 'DONE']);
+
+    expect(await runs.finish('run_life', 'FAILED', t.toISOString())).toBe(true);
+    expect(await runs.finish('run_life', 'DONE', t.toISOString())).toBe(false); // first caller wins
+    expect(await runs.replace({ ...after, status: 'RUNNING' }, 'RUNNING')).toBe(false);
+    expect(await runs.replace({ ...after, status: 'RUNNING' }, 'FAILED')).toBe(true);
+  });
+
+  it('lists runs of a flow newest first', async () => {
+    await runs.create({ ...run('run_old', '2026-12-01T00:00:00.000Z'), flowId: 'flw_list' });
+    await runs.create({ ...run('run_new', '2026-12-05T00:00:00.000Z'), flowId: 'flw_list' });
+    expect((await runs.listByFlow('flw_list', 10)).map((r) => r.runId)).toEqual(['run_new', 'run_old']);
   });
 });

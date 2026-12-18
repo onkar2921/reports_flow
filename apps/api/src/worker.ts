@@ -1,7 +1,7 @@
 /**
  * Background roles as long-running processes, for containers.
  *
- *   ROLE=worker     builds reports from the jobs queue          (Lambda: Worker)
+ *   ROLE=worker     builds reports and flow steps from the jobs queue (Lambda: Worker)
  *   ROLE=insights   writes AI summaries from the insights queue (Lambda: Insights)
  *   ROLE=scheduler  queues due scheduled reports every minute   (Lambda: Scheduler)
  *
@@ -11,7 +11,7 @@
  * Several schedulers are safe too, for the same reason (conditional nextRunAt update).
  */
 import { SQSClient } from '@aws-sdk/client-sqs';
-import { awsDeps, createLogger, generateInsights, loadSecretsFromSsm, processJob, runSchedulerTick } from '@reportflow/core';
+import { awsDeps, createLogger, generateInsights, loadSecretsFromSsm, processMessage, runSchedulerTick, type JobMessage } from '@reportflow/core';
 import { SqsRunner } from './sqsRunner.js';
 
 const role = process.env.ROLE ?? 'worker';
@@ -40,7 +40,7 @@ async function main() {
     queueUrl,
     logger,
     batchSize: role === 'insights' ? 5 : 1,
-    handle: role === 'insights' ? (m) => generateInsights(deps, m) : (m, n) => processJob(deps, m, n),
+    handle: role === 'insights' ? (m) => generateInsights(deps, m as JobMessage) : (m, n) => processMessage(deps, m, n),
   });
   process.on('SIGTERM', () => {
     logger.info({ event: 'runner.stopping' }, 'SIGTERM: finishing the current message, then exiting');

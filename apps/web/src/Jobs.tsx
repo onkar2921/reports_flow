@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiError, REPORT_TITLES, api, type Job } from './api';
+import { describeFilters, fieldsOf, useCatalog } from './catalog';
+import { IconCheck, IconClock, IconDownload, IconRetry, IconSparkle, IconX, REPORT_ICONS } from './icons';
+
+export function timeAgo(iso: string): string {
+  const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  if (s < 45) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86_400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+
+const STATUS_LABEL: Record<Job['status'], string> = { QUEUED: 'Queued', RUNNING: 'Building', DONE: 'Ready', FAILED: 'Failed' };
 
 /** The user's recent jobs. Polls every 2 seconds while any job is still queued or running. */
 export function Jobs({ version, onAuthLost }: { version: number; onAuthLost: () => void }) {
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const catalog = useCatalog();
+  const [jobs, setJobs] = useState<Job[] | null>(null);
   const [error, setError] = useState('');
 
   const load = useCallback(async () => {
@@ -20,7 +33,8 @@ export function Jobs({ version, onAuthLost }: { version: number; onAuthLost: () 
     load();
   }, [load, version]);
 
-  const waiting = jobs.some((j) => j.status === 'QUEUED' || j.status === 'RUNNING' || (j.status === 'DONE' && !j.insights && Date.now() - Date.parse(j.createdAt) < 60_000));
+  const list = jobs ?? [];
+  const waiting = list.some((j) => j.status === 'QUEUED' || j.status === 'RUNNING' || (j.status === 'DONE' && !j.insights && Date.now() - Date.parse(j.createdAt) < 60_000));
   useEffect(() => {
     if (!waiting) return;
     const timer = setInterval(load, 2000);
@@ -29,67 +43,136 @@ export function Jobs({ version, onAuthLost }: { version: number; onAuthLost: () 
 
   // Ask for a fresh signed link at click time, because links expire after 15 minutes.
   const download = async (jobId: string) => {
-    const { downloadUrl } = await api.getReport(jobId);
-    if (downloadUrl) window.location.href = downloadUrl;
+    try {
+      const { downloadUrl } = await api.getReport(jobId);
+      if (downloadUrl) window.location.href = downloadUrl;
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const retry = async (jobId: string) => {
-    await api.retry(jobId);
-    load();
+    try {
+      await api.retry(jobId);
+      load();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
+  const done = list.filter((j) => j.status === 'DONE');
+  const totalRows = done.reduce((n, j) => n + (j.rowCount ?? 0), 0);
+  const avgSec = done.length ? done.reduce((n, j) => n + (j.durationMs ?? 0), 0) / done.length / 1000 : 0;
+  const stats = [
+    { label: 'Reports', value: list.length.toLocaleString(), tone: '' },
+    { label: 'In progress', value: list.filter((j) => j.status === 'QUEUED' || j.status === 'RUNNING').length.toLocaleString(), tone: 'blue' },
+    { label: 'Rows delivered', value: totalRows.toLocaleString(), tone: 'green' },
+    { label: 'Avg build time', value: done.length ? `${avgSec.toFixed(1)} s` : '–', tone: 'violet' },
+  ];
+
   return (
-    <section className="card">
-      <h2>Your reports</h2>
-      {error && <p className="error">{error}</p>}
-      {jobs.length === 0 ? (
-        <p className="muted">No reports yet. Run one above.</p>
-      ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Report</th>
-              <th>Status</th>
-              <th>Rows</th>
-              <th>Time</th>
-              <th>Requested</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {jobs.map((j) => (
-              <tr key={j.jobId}>
-                <td>
-                  {REPORT_TITLES[j.request.reportType]} <span className="muted">{j.request.format.toUpperCase()}</span>
-                  {j.scheduleId && <span className="badge">scheduled</span>}
-                  {j.insights && (
-                    <ul className="insights">
-                      {j.insights.map((i) => (
-                        <li key={i}>{i}</li>
+    <>
+      <div className="stats">
+        {stats.map((s) => (
+          <div className={`stat ${s.tone}`} key={s.label}>
+            <span>{s.label}</span>
+            <strong>{s.value}</strong>
+          </div>
+        ))}
+      </div>
+
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2>Your reports</h2>
+            <p className="sub">The 25 most recent. Download links are created fresh each time you click.</p>
+          </div>
+          {list.some((j) => j.status === 'QUEUED' || j.status === 'RUNNING') && (
+            <span className="live">
+              <span className="dot" /> Live
+            </span>
+          )}
+        </div>
+        {error && <div className="toast bad">{error}</div>}
+        {jobs === null ? (
+          <div className="skeleton" />
+        ) : list.length === 0 ? (
+          <div className="empty">
+            <IconClock size={28} />
+            <strong>No reports yet</strong>
+            <span>Build your first one above. It runs in the background, so you never wait on the page.</span>
+          </div>
+        ) : (
+          <ul className="jobs">
+            {list.map((j) => {
+              const Icon = REPORT_ICONS[j.request.reportType];
+              const def = catalog?.types.find((t) => t.reportType === j.request.reportType);
+              const cols = fieldsOf(def, j.request);
+              return (
+                <li key={j.jobId} className={`job ${j.status.toLowerCase()}`}>
+                  <span className="job-icon">
+                    <Icon size={20} />
+                  </span>
+                  <div className="job-main">
+                    <div className="job-title">
+                      <strong>{REPORT_TITLES[j.request.reportType]}</strong>
+                      <span className="fmt">{j.request.format === 'xlsx' ? 'XLSX' : 'CSV'}</span>
+                      {j.scheduleId && <span className="pill accent tiny">Scheduled</span>}
+                    </div>
+                    <div className="summary-chips">
+                      {cols.length > 0 && (
+                        <span className="pill" title={cols.map((c) => c.label).join(', ')}>
+                          {j.request.fields ? `${cols.length} custom columns` : `${cols.length} default columns`}
+                        </span>
+                      )}
+                      {describeFilters(j.request.filters).map((t) => (
+                        <span className="pill" key={t}>
+                          {t}
+                        </span>
                       ))}
-                    </ul>
-                  )}
-                  {j.status === 'FAILED' && j.error && <div className="error small">{j.error}</div>}
-                </td>
-                <td>
-                  <span className={`status ${j.status.toLowerCase()}`}>{j.status}</span>
-                </td>
-                <td>{j.rowCount?.toLocaleString() ?? '–'}</td>
-                <td>{j.durationMs !== undefined ? `${(j.durationMs / 1000).toFixed(1)} s` : '–'}</td>
-                <td>{new Date(j.createdAt).toLocaleString()}</td>
-                <td>
-                  {j.status === 'DONE' && <button onClick={() => download(j.jobId)}>Download</button>}
-                  {j.status === 'FAILED' && (
-                    <button className="secondary" onClick={() => retry(j.jobId)}>
-                      Retry
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </section>
+                    </div>
+                    {j.insights && (
+                      <ul className="insights">
+                        {j.insights.map((i) => (
+                          <li key={i}>
+                            <IconSparkle size={13} /> {i}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {j.status === 'FAILED' && j.error && <div className="job-error">{j.error}</div>}
+                  </div>
+                  <div className="job-meta">
+                    <span className={`status ${j.status.toLowerCase()}`}>
+                      {j.status === 'DONE' ? <IconCheck size={12} /> : j.status === 'FAILED' ? <IconX size={12} /> : <span className="dot" />}
+                      {STATUS_LABEL[j.status]}
+                    </span>
+                    <span className="meta-line">
+                      {j.rowCount !== undefined ? `${j.rowCount.toLocaleString()} rows` : '—'}
+                      {j.durationMs !== undefined && ` · ${(j.durationMs / 1000).toFixed(1)} s`}
+                    </span>
+                    <span className="meta-line" title={new Date(j.createdAt).toLocaleString()}>
+                      {timeAgo(j.createdAt)}
+                    </span>
+                  </div>
+                  <div className="job-actions">
+                    {j.status === 'DONE' && (
+                      <button className="primary" onClick={() => download(j.jobId)}>
+                        <IconDownload size={15} /> Download
+                      </button>
+                    )}
+                    {j.status === 'FAILED' && (
+                      <button className="secondary" onClick={() => retry(j.jobId)}>
+                        <IconRetry size={15} /> Retry
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+    </>
   );
 }

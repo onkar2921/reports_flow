@@ -6,7 +6,15 @@ import { CreateTableCommand, DescribeTableCommand, DynamoDBClient, ResourceInUse
 
 const S = 'S' as const;
 
-export function tableDefinitions(names: { users: string; jobs: string; schedules: string }): CreateTableCommandInput[] {
+export interface TableNames {
+  users: string;
+  jobs: string;
+  schedules: string;
+  flows: string;
+  flowRuns: string;
+}
+
+export function tableDefinitions(names: TableNames): CreateTableCommandInput[] {
   return [
     {
       TableName: names.users,
@@ -56,11 +64,51 @@ export function tableDefinitions(names: { users: string; jobs: string; schedules
         { IndexName: 'byUser', KeySchema: [{ AttributeName: 'userId', KeyType: 'HASH' }], Projection: { ProjectionType: 'ALL' } },
       ],
     },
+    {
+      TableName: names.flows,
+      BillingMode: 'PAY_PER_REQUEST',
+      AttributeDefinitions: [
+        { AttributeName: 'flowId', AttributeType: S },
+        { AttributeName: 'userId', AttributeType: S },
+        { AttributeName: 'updatedAt', AttributeType: S },
+      ],
+      KeySchema: [{ AttributeName: 'flowId', KeyType: 'HASH' }],
+      GlobalSecondaryIndexes: [
+        {
+          IndexName: 'byUser',
+          KeySchema: [
+            { AttributeName: 'userId', KeyType: 'HASH' },
+            { AttributeName: 'updatedAt', KeyType: 'RANGE' },
+          ],
+          Projection: { ProjectionType: 'ALL' },
+        },
+      ],
+    },
+    {
+      TableName: names.flowRuns,
+      BillingMode: 'PAY_PER_REQUEST',
+      AttributeDefinitions: [
+        { AttributeName: 'runId', AttributeType: S },
+        { AttributeName: 'flowId', AttributeType: S },
+        { AttributeName: 'createdAt', AttributeType: S },
+      ],
+      KeySchema: [{ AttributeName: 'runId', KeyType: 'HASH' }],
+      GlobalSecondaryIndexes: [
+        {
+          IndexName: 'byFlow',
+          KeySchema: [
+            { AttributeName: 'flowId', KeyType: 'HASH' },
+            { AttributeName: 'createdAt', KeyType: 'RANGE' },
+          ],
+          Projection: { ProjectionType: 'ALL' },
+        },
+      ],
+    },
   ];
 }
 
 /** Create the tables if they do not exist yet, and wait until they are ACTIVE. Safe to run on every start. */
-export async function ensureTables(client: DynamoDBClient, names: { users: string; jobs: string; schedules: string }) {
+export async function ensureTables(client: DynamoDBClient, names: TableNames) {
   for (const definition of tableDefinitions(names)) {
     try {
       await client.send(new CreateTableCommand(definition));

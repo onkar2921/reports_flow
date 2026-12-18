@@ -10,7 +10,13 @@ import { DATASET_KEY, awsDeps, createLogger, ensureTables, generateEmployees } f
 const logger = createLogger('bootstrap');
 
 async function main() {
-  const names = { users: process.env.USERS_TABLE!, jobs: process.env.JOBS_TABLE!, schedules: process.env.SCHEDULES_TABLE! };
+  const names = {
+    users: process.env.USERS_TABLE!,
+    jobs: process.env.JOBS_TABLE!,
+    schedules: process.env.SCHEDULES_TABLE!,
+    flows: process.env.FLOWS_TABLE!,
+    flowRuns: process.env.FLOW_RUNS_TABLE!,
+  };
   // The emulators may still be starting: retry for up to a minute.
   for (let attempt = 1; ; attempt++) {
     try {

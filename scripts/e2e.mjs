@@ -38,6 +38,8 @@ const requests = [
   { reportType: 'attrition_summary', format: 'csv', filters: { from: '2025-01-01', to: '2025-12-31' } },
   { reportType: 'salary_bands', format: 'xlsx', filters: { locations: ['Pune', 'Bengaluru'] } },
   { reportType: 'employee_roster', format: 'xlsx', filters: { status: 'EXITED' } },
+  { reportType: 'employee_roster', format: 'csv', fields: ['name', 'salary', 'tenureYears'], filters: { bands: ['B5', 'B6'], joinedFrom: '2022-01-01' } },
+  { reportType: 'salary_bands', format: 'csv', fields: ['location', 'employees', 'minSalary', 'maxSalary'], filters: { minSalary: 1_500_000 } },
 ];
 const started = Date.now();
 const jobIds = [];
@@ -72,5 +74,29 @@ const schedule = await call('POST', '/api/schedules', token, {
   rule: { kind: 'weekly', everyNWeeks: 2, weekday: 1, timeOfDay: '09:00', timezone: 'Asia/Kolkata' },
 });
 if (!schedule.nextRunAt) fail('schedule has no next run');
+
+// 6. Flows: a DAG with fan-out and a join, each step a separate queue message.
+const { items: templates } = await call('GET', '/api/flow-templates', token);
+const flowStarted = Date.now();
+const flowSummaries = [];
+for (const t of templates) {
+  const flow = await call('POST', '/api/flows', token, t.definition);
+  const { runId } = await call('POST', `/api/flows/${flow.flowId}/runs`, token);
+  let out;
+  for (let i = 0; ; i++) {
+    if (i > 120) fail(`flow ${t.id} did not finish within 4 minutes`);
+    await new Promise((r) => setTimeout(r, 1000));
+    out = await call('GET', `/api/flow-runs/${runId}`, token);
+    if (out.run.status === 'FAILED') fail(`flow ${t.id} failed: ${JSON.stringify(Object.entries(out.run.nodes).filter(([, n]) => n.error))}`);
+    if (out.run.status === 'DONE') break;
+  }
+  for (const [nodeId, url] of Object.entries(out.downloads)) {
+    const res = await fetch(url);
+    const bytes = (await res.arrayBuffer()).byteLength;
+    if (res.status !== 200 || bytes === 0) fail(`flow ${t.id} output ${nodeId} -> ${res.status}, ${bytes} bytes`);
+  }
+  flowSummaries.push(`${t.id}: ${Object.keys(out.run.nodes).length} steps, ${Object.keys(out.downloads).length} file(s)`);
+}
+console.log(`  flows (${((Date.now() - flowStarted) / 1000).toFixed(1)} s): ${flowSummaries.join('; ')}`);
 
 console.log(`E2E PASSED: ${results.size} reports in ${((Date.now() - started) / 1000).toFixed(1)} s, schedule "${schedule.ruleText}"`);

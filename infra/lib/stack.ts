@@ -5,7 +5,8 @@
  *                                 |                  |--> SQS insights queue --> insights Lambda (AI)
  *                                 '--> dead-letter queue --> CloudWatch alarm
  *   EventBridge rule (every 15 min) --> scheduler Lambda --> SQS jobs queue
- *   DynamoDB: users, jobs, schedules
+ *   DynamoDB: users, jobs, schedules, flows, flow runs
+ *   Flows (DAGs): each step is one message on the jobs queue; the worker queues the next steps itself.
  *
  * Cost notes: no NAT gateway, no RDS, no load balancer. The only always-on resource is one small EC2
  * instance. Everything is removed by `cdk destroy` (demo settings, see removalPolicy below).
@@ -72,6 +73,22 @@ export class ReportFlowStack extends Stack {
       removalPolicy: demo,
     });
 
+    const flows = new dynamodb.TableV2(this, 'Flows', {
+      partitionKey: { name: 'flowId', type: dynamodb.AttributeType.STRING },
+      globalSecondaryIndexes: [
+        { indexName: 'byUser', partitionKey: { name: 'userId', type: dynamodb.AttributeType.STRING }, sortKey: { name: 'updatedAt', type: dynamodb.AttributeType.STRING } },
+      ],
+      removalPolicy: demo,
+    });
+
+    const flowRuns = new dynamodb.TableV2(this, 'FlowRuns', {
+      partitionKey: { name: 'runId', type: dynamodb.AttributeType.STRING },
+      globalSecondaryIndexes: [
+        { indexName: 'byFlow', partitionKey: { name: 'flowId', type: dynamodb.AttributeType.STRING }, sortKey: { name: 'createdAt', type: dynamodb.AttributeType.STRING } },
+      ],
+      removalPolicy: demo,
+    });
+
     // --- Files: S3 ------------------------------------------------------------------
     const files = new s3.Bucket(this, 'Files', {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
@@ -108,6 +125,8 @@ export class ReportFlowStack extends Stack {
       USERS_TABLE: users.tableName,
       JOBS_TABLE: jobs.tableName,
       SCHEDULES_TABLE: schedules.tableName,
+      FLOWS_TABLE: flows.tableName,
+      FLOW_RUNS_TABLE: flowRuns.tableName,
       JOB_QUEUE_URL: jobQueue.queueUrl,
       INSIGHTS_QUEUE_URL: insightsQueue.queueUrl,
       FILES_BUCKET: files.bucketName,
@@ -144,6 +163,10 @@ export class ReportFlowStack extends Stack {
     jobs.grantReadWriteData(worker);
     files.grantRead(worker, 'datasets/*');
     files.grantPut(worker, 'reports/*');
+    // Flow steps read the rows their inputs wrote (reports/flows/...), and queue the steps that come next.
+    files.grantRead(worker, 'reports/*');
+    flowRuns.grantReadWriteData(worker);
+    jobQueue.grantSendMessages(worker);
     worker.addToRolePolicy(new iam.PolicyStatement({ actions: ['s3:AbortMultipartUpload'], resources: [files.arnForObjects('reports/*')] }));
     insightsQueue.grantSendMessages(worker);
 
@@ -157,6 +180,8 @@ export class ReportFlowStack extends Stack {
     const scheduler = fn('Scheduler', 'scheduler.ts', 256, Duration.minutes(2));
     schedules.grantReadWriteData(scheduler);
     jobs.grantWriteData(scheduler);
+    flows.grantReadData(scheduler);
+    flowRuns.grantWriteData(scheduler);
     jobQueue.grantSendMessages(scheduler);
     new events.Rule(this, 'SchedulerTick', {
       schedule: events.Schedule.rate(Duration.minutes(15)),
@@ -192,6 +217,8 @@ export class ReportFlowStack extends Stack {
     users.grantReadWriteData(role);
     jobs.grantReadWriteData(role);
     schedules.grantReadWriteData(role);
+    flows.grantReadWriteData(role);
+    flowRuns.grantReadWriteData(role);
     jobQueue.grantSendMessages(role);
     files.grantRead(role, 'reports/*'); // needed to sign download links
     readParams(role, [props.jwtSecretParam, ...(props.anthropicApiKeyParam ? [props.anthropicApiKeyParam] : [])]);

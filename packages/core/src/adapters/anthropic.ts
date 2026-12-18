@@ -8,7 +8,7 @@
  */
 import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
-import { DEPARTMENTS, LOCATIONS, REPORT_CATALOG } from '../domain/catalog.js';
+import { BANDS, DEPARTMENTS, LOCATIONS, REPORT_CATALOG } from '../domain/catalog.js';
 import { reportRequestSchema, scheduleRuleSchema } from '../domain/schemas.js';
 import type { Llm } from '../ports.js';
 
@@ -56,7 +56,11 @@ export class AnthropicLlm implements Llm {
   }
 
   async parseReportRequest(text: string, context: { today: string; timezone: string }) {
-    const catalog = REPORT_CATALOG.map((r) => `- ${r.reportType}: ${r.description} Filters: ${r.filters.join(', ')}.`).join('\n');
+    const catalog = REPORT_CATALOG.map(
+      (r) =>
+        `- ${r.reportType}: ${r.description} Filters: ${r.filters.join(', ')}. ` +
+        `Fields: ${r.fields.map((f) => `${f.key} (${f.kind}${f.default ? ', default' : ''})`).join(', ')}.`,
+    ).join('\n');
     const system = [
       'You turn an HR user\'s plain-English request into a report request for ReportFlow.',
       `Today is ${context.today}. The user's timezone is ${context.timezone}.`,
@@ -64,6 +68,8 @@ export class AnthropicLlm implements Llm {
       catalog,
       `Departments (use exactly these names): ${DEPARTMENTS.join(', ')}.`,
       `Locations (use exactly these names): ${LOCATIONS.join(', ')}.`,
+      `Bands: ${BANDS.join(', ')}. Salaries are yearly amounts in whole rupees.`,
+      'Set "fields" only when the user asks for specific columns or groupings; otherwise leave it out. For aggregate reports, dimension fields set the grouping and at least one metric is required.',
       'Formats: "xlsx" (Excel, the default) or "csv".',
       'Dates are YYYY-MM-DD. Resolve relative dates like "last quarter" against today.',
       'Add "schedule" only if the user asks for a recurring report. Weekdays are numbers: 1 = Monday ... 7 = Sunday.',

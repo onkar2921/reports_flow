@@ -2,30 +2,45 @@
  * Report definitions: how each report type filters, groups and writes employee rows.
  *
  * The roster report streams row by row. The other reports are aggregates: they keep only
- * small counters in memory (departments x locations x bands), never the employee rows.
+ * small counters per group (the dimensions the user picked), never the employee rows.
+ *
+ * Every report produces rows as records keyed by field; `buildReport` keeps only the fields
+ * the request asked for, in its order, so the column picker works the same for every report.
  */
-import { REPORT_CATALOG } from '../domain/catalog.js';
+import { REPORT_CATALOG, resolveFields, type FieldDef } from '../domain/catalog.js';
 import type { ReportFilters, ReportRequest } from '../domain/schemas.js';
 import type { Employee, ReportStats } from '../domain/types.js';
-import type { RowWriter } from './writers.js';
+import type { Cell, RowWriter } from './writers.js';
 
 export interface BuildContext {
-  /** Today's date (YYYY-MM-DD), used for default date ranges. */
+  /** Today's date (YYYY-MM-DD), used for default date ranges and tenure. */
   today: string;
 }
 
+type Row = Record<string, Cell>;
+type Emit = (row: Row) => Promise<void>;
+
 export interface ReportDefinition {
-  columns: string[];
-  run(employees: AsyncIterable<Employee>, writer: RowWriter, request: ReportRequest, ctx: BuildContext): Promise<ReportStats>;
+  run(employees: AsyncIterable<Employee>, emit: Emit, request: ReportRequest, fields: FieldDef[], ctx: BuildContext): Promise<ReportStats>;
 }
 
 export function reportTitle(reportType: ReportRequest['reportType']): string {
   return REPORT_CATALOG.find((r) => r.reportType === reportType)?.title ?? reportType;
 }
 
-function matches(e: Employee, f: ReportFilters, defaultStatus: 'ACTIVE' | 'EXITED' | 'ALL'): boolean {
+/** Column headers for a request: the chosen fields' labels, or the report's defaults. */
+export function reportColumns(request: Pick<ReportRequest, 'reportType' | 'fields'>): string[] {
+  return resolveFields(request.reportType, request.fields).map((f) => f.label);
+}
+
+export function matches(e: Employee, f: ReportFilters, defaultStatus: 'ACTIVE' | 'EXITED' | 'ALL'): boolean {
   if (f.departments?.length && !f.departments.includes(e.department as never)) return false;
   if (f.locations?.length && !f.locations.includes(e.location as never)) return false;
+  if (f.bands?.length && !f.bands.includes(e.band as never)) return false;
+  if (f.joinedFrom && e.joinDate < f.joinedFrom) return false;
+  if (f.joinedTo && e.joinDate > f.joinedTo) return false;
+  if (f.minSalary !== undefined && e.salary < f.minSalary) return false;
+  if (f.maxSalary !== undefined && e.salary > f.maxSalary) return false;
   const status = f.status ?? defaultStatus;
   if (status !== 'ALL' && e.status !== status) return false;
   return true;
@@ -39,17 +54,50 @@ function top(map: Map<string, number>, n = 5) {
 }
 
 const bump = (map: Map<string, number>, key: string, by = 1) => map.set(key, (map.get(key) ?? 0) + by);
+const round1 = (n: number) => Math.round(n * 10) / 10;
+const DAY_MS = 86_400_000;
+
+/** Years between joining and leaving (or today), one decimal. */
+export function tenureYears(e: Employee, today: string): number {
+  const end = e.exitDate ?? today;
+  return round1(Math.max(0, Date.parse(end) - Date.parse(e.joinDate)) / (365.25 * DAY_MS));
+}
+
+/**
+ * Small helper for aggregate reports: one accumulator per combination of the chosen dimensions.
+ * Rows come out sorted by their dimension values.
+ */
+class Groups<A> {
+  private readonly groups = new Map<string, { dims: Row; acc: A }>();
+  constructor(private readonly dims: FieldDef[], private readonly init: () => A) {}
+
+  get(e: Employee): A {
+    const values = this.dims.map((d) => String(e[d.key as keyof Employee] ?? ''));
+    const key = values.join('\u0000');
+    let group = this.groups.get(key);
+    if (!group) {
+      group = { dims: Object.fromEntries(this.dims.map((d, i) => [d.key, values[i] ?? ''])), acc: this.init() };
+      this.groups.set(key, group);
+    }
+    return group.acc;
+  }
+
+  sorted() {
+    return [...this.groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, g]) => g);
+  }
+}
+
+const dimensions = (fields: FieldDef[]) => fields.filter((f) => f.kind === 'dimension');
 
 const roster: ReportDefinition = {
-  columns: ['Employee ID', 'Name', 'Email', 'Department', 'Location', 'Title', 'Band', 'Join date', 'Exit date', 'Status'],
-  async run(employees, writer, request) {
+  async run(employees, emit, request, _fields, ctx) {
     const byDept = new Map<string, number>();
     let active = 0;
     let exited = 0;
     let rows = 0;
     for await (const e of employees) {
       if (!matches(e, request.filters, 'ALL')) continue;
-      await writer.write([e.employeeId, e.name, e.email, e.department, e.location, e.title, e.band, e.joinDate, e.exitDate, e.status]);
+      await emit({ ...e, tenureYears: tenureYears(e, ctx.today) } as unknown as Row);
       rows++;
       bump(byDept, e.department);
       if (e.status === 'ACTIVE') active++;
@@ -60,82 +108,90 @@ const roster: ReportDefinition = {
 };
 
 const headcount: ReportDefinition = {
-  columns: ['Department', 'Location', 'Active headcount'],
-  async run(employees, writer, request) {
-    const cells = new Map<string, number>();
+  async run(employees, emit, request, fields, ctx) {
+    const groups = new Groups(dimensions(fields), () => ({ count: 0, salary: 0, tenure: 0 }));
     const byDept = new Map<string, number>();
     let total = 0;
     for await (const e of employees) {
       if (!matches(e, request.filters, 'ACTIVE')) continue;
-      bump(cells, `${e.department}\u0000${e.location}`);
+      const g = groups.get(e);
+      g.count++;
+      g.salary += e.salary;
+      g.tenure += tenureYears(e, ctx.today);
       bump(byDept, e.department);
       total++;
     }
-    const keys = [...cells.keys()].sort();
-    for (const key of keys) {
-      const [department, location] = key.split('\u0000');
-      await writer.write([department ?? '', location ?? '', cells.get(key) ?? 0]);
+    const rows = groups.sorted();
+    for (const { dims, acc } of rows) {
+      await emit({ ...dims, headcount: acc.count, averageSalary: Math.round(acc.salary / acc.count), averageTenureYears: round1(acc.tenure / acc.count) });
     }
-    return { rowCount: keys.length, topGroups: top(byDept), totals: { activeHeadcount: total, departments: byDept.size } };
+    return { rowCount: rows.length, topGroups: top(byDept), totals: { activeHeadcount: total, departments: byDept.size } };
   },
 };
 
 const attrition: ReportDefinition = {
-  columns: ['Department', 'Headcount at start', 'Exits', 'Attrition rate (%)'],
-  async run(employees, writer, request, ctx) {
+  async run(employees, emit, request, fields, ctx) {
     const to = request.filters.to ?? ctx.today;
     const from = request.filters.from ?? `${Number(to.slice(0, 4)) - 1}${to.slice(4)}`; // default: the last 12 months
-    const start = new Map<string, number>();
-    const exits = new Map<string, number>();
+    const groups = new Groups(dimensions(fields), () => ({ start: 0, exits: 0 }));
+    const deptStart = new Map<string, number>();
+    const deptExits = new Map<string, number>();
+    let totalStart = 0;
+    let totalExits = 0;
     for await (const e of employees) {
       if (!matches(e, request.filters, 'ALL')) continue;
       const employedAtStart = e.joinDate < from && (e.exitDate === null || e.exitDate >= from);
-      if (employedAtStart) bump(start, e.department);
-      if (e.exitDate !== null && e.exitDate >= from && e.exitDate <= to) bump(exits, e.department);
+      const exitedInRange = e.exitDate !== null && e.exitDate >= from && e.exitDate <= to;
+      if (!employedAtStart && !exitedInRange) continue;
+      const g = groups.get(e);
+      if (employedAtStart) {
+        g.start++;
+        totalStart++;
+        bump(deptStart, e.department);
+      }
+      if (exitedInRange) {
+        g.exits++;
+        totalExits++;
+        bump(deptExits, e.department);
+      }
     }
-    const departments = [...new Set([...start.keys(), ...exits.keys()])].sort();
-    const rates = new Map<string, number>();
-    let totalStart = 0;
-    let totalExits = 0;
-    for (const d of departments) {
-      const s = start.get(d) ?? 0;
-      const x = exits.get(d) ?? 0;
-      const rate = s === 0 ? 0 : Math.round((x / s) * 10000) / 100;
-      rates.set(d, rate);
-      totalStart += s;
-      totalExits += x;
-      await writer.write([d, s, x, rate]);
+    const rate = (exits: number, start: number) => (start === 0 ? 0 : Math.round((exits / start) * 10000) / 100);
+    const rows = groups.sorted();
+    for (const { dims, acc } of rows) {
+      await emit({ ...dims, headcountAtStart: acc.start, exits: acc.exits, attritionRatePct: rate(acc.exits, acc.start) });
     }
-    const overall = totalStart === 0 ? 0 : Math.round((totalExits / totalStart) * 10000) / 100;
-    return { rowCount: departments.length, topGroups: top(rates), totals: { headcountAtStart: totalStart, exits: totalExits, attritionRatePct: overall } };
+    const deptRates = new Map([...new Set([...deptStart.keys(), ...deptExits.keys()])].map((d) => [d, rate(deptExits.get(d) ?? 0, deptStart.get(d) ?? 0)]));
+    return {
+      rowCount: rows.length,
+      topGroups: top(deptRates),
+      totals: { headcountAtStart: totalStart, exits: totalExits, attritionRatePct: rate(totalExits, totalStart) },
+    };
   },
 };
 
 const salaryBands: ReportDefinition = {
-  columns: ['Department', 'Band', 'Employees', 'Average salary'],
-  async run(employees, writer, request) {
-    const count = new Map<string, number>();
-    const sum = new Map<string, number>();
+  async run(employees, emit, request, fields) {
+    const groups = new Groups(dimensions(fields), () => ({ count: 0, sum: 0, min: Infinity, max: -Infinity }));
     const byBand = new Map<string, number>();
     let employeesTotal = 0;
     let salaryTotal = 0;
     for await (const e of employees) {
       if (!matches(e, request.filters, 'ACTIVE')) continue;
-      const key = `${e.department}\u0000${e.band}`;
-      bump(count, key);
-      bump(sum, key, e.salary);
+      const g = groups.get(e);
+      g.count++;
+      g.sum += e.salary;
+      g.min = Math.min(g.min, e.salary);
+      g.max = Math.max(g.max, e.salary);
       bump(byBand, e.band);
       employeesTotal++;
       salaryTotal += e.salary;
     }
-    const keys = [...count.keys()].sort();
-    for (const key of keys) {
-      const [department, band] = key.split('\u0000');
-      const n = count.get(key) ?? 0;
-      await writer.write([department ?? '', band ?? '', n, n === 0 ? 0 : Math.round((sum.get(key) ?? 0) / n)]);
+    const rows = groups.sorted();
+    for (const { dims, acc } of rows) {
+      await emit({ ...dims, employees: acc.count, averageSalary: Math.round(acc.sum / acc.count), minSalary: acc.min, maxSalary: acc.max, totalSalary: acc.sum });
     }
     return {
-      rowCount: keys.length,
+      rowCount: rows.length,
       topGroups: top(byBand),
       totals: { employees: employeesTotal, averageSalary: employeesTotal === 0 ? 0 : Math.round(salaryTotal / employeesTotal) },
     };
@@ -148,6 +204,14 @@ export const REPORTS: Record<ReportRequest['reportType'], ReportDefinition> = {
   attrition_summary: attrition,
   salary_bands: salaryBands,
 };
+
+/** Run a report and write only the requested fields, in the requested order. */
+export async function buildReport(employees: AsyncIterable<Employee>, writer: RowWriter, request: ReportRequest, ctx: BuildContext): Promise<ReportStats> {
+  const fields = resolveFields(request.reportType, request.fields);
+  const keys = fields.map((f) => f.key);
+  const emit: Emit = (row) => writer.write(keys.map((k) => row[k] ?? null));
+  return REPORTS[request.reportType].run(employees, emit, request, fields, ctx);
+}
 
 /** Turn a stream of NDJSON lines into employees, skipping blank lines. */
 export async function* parseEmployees(lines: AsyncIterable<string>): AsyncGenerator<Employee> {

@@ -49,7 +49,9 @@ export interface Schedule {
   scheduleId: string;
   userId: string;
   name: string;
-  request: ReportRequest;
+  /** What to run: a report request, or a flow (exactly one of the two). */
+  request?: ReportRequest;
+  flowId?: string;
   rule: ScheduleRule;
   active: boolean;
   /** Next run in UTC (ISO 8601). */

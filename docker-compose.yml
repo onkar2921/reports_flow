@@ -25,6 +25,8 @@ x-app-env: &app-env
   USERS_TABLE: reportflow-users
   JOBS_TABLE: reportflow-jobs
   SCHEDULES_TABLE: reportflow-schedules
+  FLOWS_TABLE: reportflow-flows
+  FLOW_RUNS_TABLE: reportflow-flow-runs
   JOB_QUEUE_URL: http://sqs:9324/000000000000/reportflow-jobs
   INSIGHTS_QUEUE_URL: http://sqs:9324/000000000000/reportflow-insights
   FILES_DIR: /data/files

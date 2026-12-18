@@ -3,8 +3,9 @@
  * (conditional claims, at-least-once delivery, retries, a dead-letter list), so the tests
  * exercise the real behaviour without an AWS account.
  */
-import type { Job, JobMessage, Schedule, User } from '../domain/types.js';
-import type { JobRepository, Page, Queue, ScheduleRepository, UserRepository } from '../ports.js';
+import type { Job, Schedule, User } from '../domain/types.js';
+import type { Flow, FlowRun, FlowRunStatus, NodeRun } from '../flows/schema.js';
+import type { FlowRepository, FlowRunRepository, JobRepository, NodeResult, Page, Queue, QueueMessage, ScheduleRepository, UserRepository } from '../ports.js';
 
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -113,7 +114,102 @@ export class MemoryUserRepository implements UserRepository {
   }
 }
 
-export type QueueHandler = (message: JobMessage, receiveCount: number) => Promise<unknown>;
+export class MemoryFlowRepository implements FlowRepository {
+  readonly items = new Map<string, Flow>();
+  async create(flow: Flow) {
+    if (this.items.has(flow.flowId)) throw new Error(`Flow ${flow.flowId} already exists`);
+    this.items.set(flow.flowId, clone(flow));
+  }
+  async get(flowId: string) {
+    const f = this.items.get(flowId);
+    return f && clone(f);
+  }
+  async listByUser(userId: string) {
+    return [...this.items.values()].filter((f) => f.userId === userId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(clone);
+  }
+  async put(flow: Flow) {
+    this.items.set(flow.flowId, clone(flow));
+  }
+  async delete(flowId: string) {
+    this.items.delete(flowId);
+  }
+}
+
+export class MemoryFlowRunRepository implements FlowRunRepository {
+  readonly items = new Map<string, FlowRun>();
+  private node(runId: string, nodeId: string): NodeRun | undefined {
+    return this.items.get(runId)?.nodes[nodeId];
+  }
+  async create(run: FlowRun) {
+    if (this.items.has(run.runId)) throw new Error(`Run ${run.runId} already exists`);
+    this.items.set(run.runId, clone(run));
+  }
+  async get(runId: string) {
+    const r = this.items.get(runId);
+    return r && clone(r);
+  }
+  async listByFlow(flowId: string, limit: number) {
+    return [...this.items.values()]
+      .filter((r) => r.flowId === flowId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.runId.localeCompare(a.runId))
+      .slice(0, limit)
+      .map(clone);
+  }
+  async claimNode(runId: string, nodeId: string, now: Date, leaseUntil: Date) {
+    const n = this.node(runId, nodeId);
+    if (!n) return undefined;
+    const ready = n.status === 'QUEUED' || (n.status === 'PENDING' && n.remaining === 0) || (n.status === 'RUNNING' && (n.leaseUntil ?? '') < now.toISOString());
+    if (!ready) return undefined;
+    Object.assign(n, { status: 'RUNNING', startedAt: now.toISOString(), leaseUntil: leaseUntil.toISOString(), attempts: n.attempts + 1 });
+    return this.get(runId);
+  }
+  async completeNode(runId: string, nodeId: string, result: NodeResult) {
+    const n = this.node(runId, nodeId);
+    if (!n) return;
+    Object.assign(n, { status: 'DONE', ...clone(result) });
+    delete n.leaseUntil;
+    delete n.error;
+  }
+  async releaseNode(runId: string, nodeId: string, error: string) {
+    const n = this.node(runId, nodeId);
+    if (!n || n.status !== 'RUNNING') return;
+    Object.assign(n, { status: 'QUEUED', error });
+    delete n.leaseUntil;
+  }
+  async failNode(runId: string, nodeId: string, error: string, finishedAt: string) {
+    const n = this.node(runId, nodeId);
+    if (!n) return;
+    Object.assign(n, { status: 'FAILED', error, finishedAt });
+    delete n.leaseUntil;
+  }
+  async markInputDone(runId: string, childId: string, parentId: string) {
+    const n = this.node(runId, childId);
+    if (!n) return undefined;
+    if (!n.got[parentId]) {
+      n.got[parentId] = true;
+      n.remaining--;
+    }
+    return clone(n);
+  }
+  async skipNode(runId: string, nodeId: string, reason: string) {
+    const n = this.node(runId, nodeId);
+    if (n && (n.status === 'PENDING' || n.status === 'QUEUED')) Object.assign(n, { status: 'SKIPPED', error: reason });
+  }
+  async finish(runId: string, status: Exclude<FlowRunStatus, 'RUNNING'>, finishedAt: string) {
+    const r = this.items.get(runId);
+    if (!r || r.status !== 'RUNNING') return false;
+    Object.assign(r, { status, finishedAt });
+    return true;
+  }
+  async replace(run: FlowRun, expected: FlowRunStatus) {
+    const r = this.items.get(run.runId);
+    if (!r || r.status !== expected) return false;
+    this.items.set(run.runId, clone(run));
+    return true;
+  }
+}
+
+export type QueueHandler = (message: QueueMessage, receiveCount: number) => Promise<unknown>;
 
 /**
  * Behaves like SQS with a redrive policy: each delivery bumps the receive count,
@@ -121,14 +217,14 @@ export type QueueHandler = (message: JobMessage, receiveCount: number) => Promis
  * moves to `deadLetters`.
  */
 export class MemoryQueue implements Queue {
-  readonly pending: { body: JobMessage; receiveCount: number }[] = [];
-  readonly deadLetters: JobMessage[] = [];
+  readonly pending: { body: QueueMessage; receiveCount: number }[] = [];
+  readonly deadLetters: QueueMessage[] = [];
   private timer: NodeJS.Timeout | undefined;
   private busy = false;
 
   constructor(private readonly maxReceiveCount = 5) {}
 
-  async send(message: JobMessage) {
+  async send(message: QueueMessage) {
     this.pending.push({ body: clone(message), receiveCount: 0 });
   }
 

@@ -4,7 +4,7 @@
  */
 import { IANAZone } from 'luxon';
 import { z } from 'zod';
-import { DEPARTMENTS, LOCATIONS } from './catalog.js';
+import { BANDS, DEPARTMENTS, LOCATIONS, reportTypeDef } from './catalog.js';
 
 export const REPORT_TYPES = [
   'employee_roster',
@@ -18,24 +18,54 @@ export const formatSchema = z.enum(['csv', 'xlsx']);
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
 
+const salary = z.number().int().min(0).max(100_000_000);
+
 export const filtersSchema = z
   .object({
     departments: z.array(z.enum(DEPARTMENTS)).max(DEPARTMENTS.length).optional(),
     locations: z.array(z.enum(LOCATIONS)).max(LOCATIONS.length).optional(),
+    bands: z.array(z.enum(BANDS)).max(BANDS.length).optional(),
     status: z.enum(['ACTIVE', 'EXITED', 'ALL']).optional(),
-    from: isoDate.optional(),
-    to: isoDate.optional(),
+    from: isoDate.optional().describe('Attrition period start'),
+    to: isoDate.optional().describe('Attrition period end'),
+    joinedFrom: isoDate.optional().describe('Only employees who joined on or after this date'),
+    joinedTo: isoDate.optional().describe('Only employees who joined on or before this date'),
+    minSalary: salary.optional(),
+    maxSalary: salary.optional(),
   })
   .strict()
-  .refine((f) => !f.from || !f.to || f.from <= f.to, { message: '"from" must be on or before "to"' });
+  .refine((f) => !f.from || !f.to || f.from <= f.to, { message: '"from" must be on or before "to"' })
+  .refine((f) => !f.joinedFrom || !f.joinedTo || f.joinedFrom <= f.joinedTo, { message: '"joinedFrom" must be on or before "joinedTo"' })
+  .refine((f) => f.minSalary === undefined || f.maxSalary === undefined || f.minSalary <= f.maxSalary, { message: '"minSalary" must not exceed "maxSalary"' });
 
 export const reportRequestSchema = z
   .object({
     reportType: reportTypeSchema,
     format: formatSchema.default('xlsx'),
     filters: filtersSchema.default({}),
+    fields: z
+      .array(z.string().max(40))
+      .min(1)
+      .max(20)
+      .optional()
+      .describe('Columns to include, in order. Omit for the report\'s default columns.'),
   })
-  .strict();
+  .strict()
+  .superRefine((r, ctx) => {
+    if (!r.fields) return;
+    const def = reportTypeDef(r.reportType);
+    if (!def) return;
+    const unknown = r.fields.filter((key) => !def.fields.some((f) => f.key === key));
+    if (unknown.length) {
+      ctx.addIssue({ code: 'custom', path: ['fields'], message: `Unknown field(s) for ${r.reportType}: ${unknown.join(', ')}` });
+      return;
+    }
+    if (new Set(r.fields).size !== r.fields.length) ctx.addIssue({ code: 'custom', path: ['fields'], message: 'Each field can be chosen once' });
+    const kinds = r.fields.map((key) => def.fields.find((f) => f.key === key)?.kind);
+    if (kinds.includes('dimension') && !kinds.includes('metric')) {
+      ctx.addIssue({ code: 'custom', path: ['fields'], message: 'Choose at least one metric' });
+    }
+  });
 
 const weekday = z.number().int().min(1).max(7); // 1 = Monday ... 7 = Sunday (ISO, same as Luxon)
 const timeOfDay = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm, 24-hour');
@@ -54,10 +84,14 @@ export const scheduleRuleSchema = z.discriminatedUnion('kind', [
 export const createScheduleSchema = z
   .object({
     name: z.string().trim().min(1).max(80),
-    request: reportRequestSchema,
+    /** Run a report... */
+    request: reportRequestSchema.optional(),
+    /** ...or a saved flow. Exactly one of the two. */
+    flowId: z.string().regex(/^flw_[0-9A-Z]{26}$/, 'Unknown flow id').optional(),
     rule: scheduleRuleSchema,
   })
-  .strict();
+  .strict()
+  .refine((s) => Boolean(s.request) !== Boolean(s.flowId), { message: 'Give either a report "request" or a "flowId"' });
 
 export const updateScheduleSchema = z
   .object({

@@ -13,8 +13,9 @@ import { GetObjectCommand, HeadObjectCommand, S3Client } from '@aws-sdk/client-s
 import { Upload } from '@aws-sdk/lib-storage';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
-import type { Job, JobMessage, Schedule, User } from '../domain/types.js';
-import type { FileStore, JobRepository, Page, Queue, ScheduleRepository, UserRepository } from '../ports.js';
+import type { Job, Schedule, User } from '../domain/types.js';
+import type { Flow, FlowRun, FlowRunStatus, NodeRun } from '../flows/schema.js';
+import type { FileStore, FlowRepository, FlowRunRepository, JobRepository, NodeResult, Page, Queue, QueueMessage, ScheduleRepository, UserRepository } from '../ports.js';
 
 export const documentClient = (client = new DynamoDBClient({})) =>
   DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
@@ -252,10 +253,163 @@ export class DynamoUserRepository implements UserRepository {
   }
 }
 
+export class DynamoFlowRepository implements FlowRepository {
+  constructor(private readonly db: DynamoDBDocumentClient, private readonly table: string) {}
+
+  async create(flow: Flow) {
+    await this.db.send(new PutCommand({ TableName: this.table, Item: flow, ConditionExpression: 'attribute_not_exists(flowId)' }));
+  }
+  async get(flowId: string) {
+    const out = await this.db.send(new GetCommand({ TableName: this.table, Key: { flowId } }));
+    return out.Item as Flow | undefined;
+  }
+  async listByUser(userId: string) {
+    const out = await this.db.send(
+      new QueryCommand({ TableName: this.table, IndexName: 'byUser', KeyConditionExpression: 'userId = :u', ExpressionAttributeValues: { ':u': userId }, ScanIndexForward: false }),
+    );
+    return (out.Items ?? []) as Flow[];
+  }
+  async put(flow: Flow) {
+    await this.db.send(new PutCommand({ TableName: this.table, Item: flow }));
+  }
+  async delete(flowId: string) {
+    await this.db.send(new DeleteCommand({ TableName: this.table, Key: { flowId } }));
+  }
+}
+
+/**
+ * One item per run; node states live in a map attribute (`nodes.<nodeId>`), and every change is
+ * a conditional update on that nested path. Node ids go through #placeholders like any name.
+ */
+export class DynamoFlowRunRepository implements FlowRunRepository {
+  constructor(private readonly db: DynamoDBDocumentClient, private readonly table: string) {}
+
+  private update(runId: string, nodeId: string, expression: string, condition: string | undefined, values: Record<string, unknown>, extraNames: Record<string, string> = {}) {
+    return this.db.send(
+      new UpdateCommand({
+        TableName: this.table,
+        Key: { runId },
+        UpdateExpression: expression,
+        ...(condition ? { ConditionExpression: condition } : {}),
+        // DynamoDB rejects names an expression does not use, so pass only the ones that appear.
+        ExpressionAttributeNames: Object.fromEntries(
+          Object.entries({ '#n': nodeId, '#st': 'status', ...extraNames }).filter(([k]) => `${expression} ${condition ?? ''}`.includes(k)),
+        ),
+        ...(Object.keys(values).length ? { ExpressionAttributeValues: values } : {}),
+        ReturnValues: 'ALL_NEW',
+      }),
+    );
+  }
+
+  async create(run: FlowRun) {
+    await this.db.send(new PutCommand({ TableName: this.table, Item: run, ConditionExpression: 'attribute_not_exists(runId)' }));
+  }
+
+  async get(runId: string) {
+    const out = await this.db.send(new GetCommand({ TableName: this.table, Key: { runId }, ConsistentRead: true }));
+    return out.Item as FlowRun | undefined;
+  }
+
+  async listByFlow(flowId: string, limit: number) {
+    const out = await this.db.send(
+      new QueryCommand({
+        TableName: this.table,
+        IndexName: 'byFlow',
+        KeyConditionExpression: 'flowId = :f',
+        ExpressionAttributeValues: { ':f': flowId },
+        ScanIndexForward: false,
+        Limit: limit,
+      }),
+    );
+    return (out.Items ?? []) as FlowRun[];
+  }
+
+  async claimNode(runId: string, nodeId: string, now: Date, leaseUntil: Date) {
+    try {
+      const out = await this.update(
+        runId,
+        nodeId,
+        'SET nodes.#n.#st = :running, nodes.#n.startedAt = :now, nodes.#n.leaseUntil = :lease, nodes.#n.attempts = nodes.#n.attempts + :one',
+        'nodes.#n.#st = :queued OR (nodes.#n.#st = :pending AND nodes.#n.remaining = :zero) OR (nodes.#n.#st = :running AND nodes.#n.leaseUntil < :now)',
+        { ':running': 'RUNNING', ':queued': 'QUEUED', ':pending': 'PENDING', ':zero': 0, ':one': 1, ':now': now.toISOString(), ':lease': leaseUntil.toISOString() },
+      );
+      return out.Attributes as FlowRun;
+    } catch (error) {
+      if ((error as { name?: string }).name === 'ConditionalCheckFailedException') return undefined;
+      throw error;
+    }
+  }
+
+  async completeNode(runId: string, nodeId: string, r: NodeResult) {
+    await this.update(
+      runId,
+      nodeId,
+      'SET nodes.#n.#st = :done, nodes.#n.finishedAt = :f, nodes.#n.rowCount = :rc, nodes.#n.durationMs = :d, nodes.#n.#cols = :cols, nodes.#n.fileKey = :k REMOVE nodes.#n.leaseUntil, nodes.#n.#err',
+      undefined,
+      { ':done': 'DONE', ':f': r.finishedAt, ':rc': r.rowCount, ':d': r.durationMs, ':cols': r.columns, ':k': r.fileKey },
+      { '#cols': 'columns', '#err': 'error' },
+    );
+  }
+
+  async releaseNode(runId: string, nodeId: string, error: string) {
+    await conditional(() =>
+      this.update(runId, nodeId, 'SET nodes.#n.#st = :queued, nodes.#n.#err = :e REMOVE nodes.#n.leaseUntil', 'nodes.#n.#st = :running', { ':queued': 'QUEUED', ':running': 'RUNNING', ':e': error.slice(0, 500) }, { '#err': 'error' }),
+    );
+  }
+
+  async failNode(runId: string, nodeId: string, error: string, finishedAt: string) {
+    await this.update(runId, nodeId, 'SET nodes.#n.#st = :failed, nodes.#n.#err = :e, nodes.#n.finishedAt = :f REMOVE nodes.#n.leaseUntil', undefined, { ':failed': 'FAILED', ':e': error.slice(0, 500), ':f': finishedAt }, { '#err': 'error' });
+  }
+
+  async markInputDone(runId: string, childId: string, parentId: string): Promise<NodeRun | undefined> {
+    try {
+      const out = await this.update(
+        runId,
+        childId,
+        'SET nodes.#n.got.#p = :t, nodes.#n.remaining = nodes.#n.remaining - :one',
+        'attribute_exists(nodes.#n) AND attribute_not_exists(nodes.#n.got.#p)',
+        { ':t': true, ':one': 1 },
+        { '#p': parentId },
+      );
+      return (out.Attributes as FlowRun).nodes[childId];
+    } catch (error) {
+      if ((error as { name?: string }).name !== 'ConditionalCheckFailedException') throw error;
+      return (await this.get(runId))?.nodes[childId]; // already counted: report the current state
+    }
+  }
+
+  async skipNode(runId: string, nodeId: string, reason: string) {
+    await conditional(() =>
+      this.update(runId, nodeId, 'SET nodes.#n.#st = :skipped, nodes.#n.#err = :e', 'nodes.#n.#st IN (:pending, :queued)', { ':skipped': 'SKIPPED', ':e': reason, ':pending': 'PENDING', ':queued': 'QUEUED' }, { '#err': 'error' }),
+    );
+  }
+
+  async finish(runId: string, status: Exclude<FlowRunStatus, 'RUNNING'>, finishedAt: string) {
+    return conditional(() =>
+      this.db.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: { runId },
+          UpdateExpression: 'SET #st = :s, finishedAt = :f',
+          ConditionExpression: '#st = :running',
+          ExpressionAttributeNames: { '#st': 'status' },
+          ExpressionAttributeValues: { ':s': status, ':f': finishedAt, ':running': 'RUNNING' },
+        }),
+      ),
+    );
+  }
+
+  async replace(run: FlowRun, expected: FlowRunStatus) {
+    return conditional(() =>
+      this.db.send(new PutCommand({ TableName: this.table, Item: run, ConditionExpression: '#st = :expected', ExpressionAttributeNames: { '#st': 'status' }, ExpressionAttributeValues: { ':expected': expected } })),
+    );
+  }
+}
+
 export class SqsQueue implements Queue {
   constructor(private readonly sqs: SQSClient, private readonly queueUrl: string) {}
 
-  async send(message: JobMessage) {
+  async send(message: QueueMessage) {
     await this.sqs.send(new SendMessageCommand({ QueueUrl: this.queueUrl, MessageBody: JSON.stringify(message) }));
   }
 }

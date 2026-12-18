@@ -16,10 +16,11 @@ import {
   createLogger,
   generateEmployees,
   generateInsights,
+  type JobMessage,
   llmFromEnv,
   loadSecretsFromSsm,
   localDeps,
-  processJob,
+  processMessage,
   runSchedulerTick,
 } from '@reportflow/core';
 import { createApp } from './app.js';
@@ -69,8 +70,8 @@ async function main() {
   }
 
   // Stand-ins for the Lambdas and EventBridge, so the whole flow runs on one machine.
-  deps.jobQueue.start((message, receiveCount) => processJob(deps, message, receiveCount));
-  deps.insightsQueue.start((message) => generateInsights(deps, message));
+  deps.jobQueue.start((message, receiveCount) => processMessage(deps, message, receiveCount));
+  deps.insightsQueue.start((message) => generateInsights(deps, message as JobMessage));
   const tick = setInterval(() => runSchedulerTick(deps).catch((err) => logger.error({ err, event: 'scheduler.error' }, 'scheduler tick failed')), 60_000);
   tick.unref();
 

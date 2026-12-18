@@ -8,16 +8,19 @@ import { createScheduleSchema, updateScheduleSchema } from '../domain/schemas.js
 import type { Schedule } from '../domain/types.js';
 import type { Deps } from '../ports.js';
 import { createReportJob, newTraceId } from './jobs.js';
+import { getFlowForUser, startFlowRun } from '../flows/usecases.js';
 
 export async function createSchedule(deps: Deps, userId: string, input: unknown): Promise<Schedule> {
   const parsed = createScheduleSchema.safeParse(input);
   if (!parsed.success) throw badRequest('Invalid schedule', parsed.error.issues);
+  if (parsed.data.flowId) await getFlowForUser(deps, userId, parsed.data.flowId); // 404 unless it is theirs
   const now = deps.clock.now();
   const schedule: Schedule = {
     scheduleId: `sch_${ulid()}`,
     userId,
     name: parsed.data.name,
-    request: parsed.data.request,
+    ...(parsed.data.request ? { request: parsed.data.request } : {}),
+    ...(parsed.data.flowId ? { flowId: parsed.data.flowId } : {}),
     rule: parsed.data.rule,
     active: true,
     nextRunAt: firstRunAt(parsed.data.rule, now).toISOString(),
@@ -75,7 +78,8 @@ export async function runSchedulerTick(deps: Deps): Promise<{ queued: number; sk
       continue;
     }
     try {
-      await createReportJob(deps, schedule.userId, schedule.request, { scheduleId: schedule.scheduleId, traceId: newTraceId() });
+      if (schedule.flowId) await startFlowRun(deps, schedule.userId, schedule.flowId, { scheduleId: schedule.scheduleId });
+      else await createReportJob(deps, schedule.userId, schedule.request, { scheduleId: schedule.scheduleId, traceId: newTraceId() });
       queued++;
       log.info({ scheduleId: schedule.scheduleId, nextRunAt: next }, 'scheduled run queued');
     } catch (error) {
